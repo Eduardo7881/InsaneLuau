@@ -10,6 +10,14 @@ namespace {
 int failures = 0;
 #define IL_CHECK(cond) do { if (!(cond)) { std::cerr << "FAIL " << __LINE__ << " : " #cond "\n"; ++failures; } } while (0)
 
+void dumpSourceIfMissing(const char* fixture, const std::string& source,
+                         const char* expected) {
+    if (source.find(expected) != std::string::npos)
+        return;
+    std::cerr << "SOURCE DIAGNOSTIC [" << fixture << "] missing '" << expected
+              << "':\n" << source << "\n";
+}
+
 #ifdef INSANELUAU_FIXTURE_DIR
 std::vector<std::uint8_t> readFixture(const std::string& name) {
     std::ifstream in(std::string(INSANELUAU_FIXTURE_DIR) + "/" + name + ".luac", std::ios::binary);
@@ -53,6 +61,7 @@ void testNumericForSource() {
     auto r = d.decompileBytes(std::string_view(
         reinterpret_cast<const char*>(bytes.data()), bytes.size()));
     IL_CHECK(r.success);
+    dumpSourceIfMissing("loops", r.source, "for ");
     IL_CHECK(r.source.find("for") != std::string::npos);
 }
 
@@ -64,6 +73,7 @@ void testClosuresSource() {
         reinterpret_cast<const char*>(bytes.data()), bytes.size()));
     IL_CHECK(r.success);
     IL_CHECK(r.source.find("function") != std::string::npos);
+    dumpSourceIfMissing("closures", r.source, "local function makeCounter()");
     IL_CHECK(r.source.find("local function makeCounter()") != std::string::npos);
     IL_CHECK(r.source.find("return function()") != std::string::npos);
 }
