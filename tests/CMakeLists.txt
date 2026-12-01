@@ -50,6 +50,7 @@ if (INSANELUAU_LUAU_AVAILABLE)
         roblox_services
         roblox_events
         multireturns
+        table_escape
     )
 
     set(INSANELUAU_FIXTURE_OUTPUTS)
