@@ -85,14 +85,14 @@ void testMethodCall() {
 }
 
 void testDecimalEscapesAreUnambiguous() {
-    const std::string value("\\1" "2", 2);
+    const std::string value("\1" "2", 2);
     auto call = std::make_shared<insaneluau::ast::CallStmt>();
     call->call = std::make_shared<insaneluau::ast::CallExpr>(
         std::make_shared<insaneluau::ast::GlobalExpr>("print"),
         std::vector<insaneluau::ast::ExprPtr>{
             std::make_shared<insaneluau::ast::StringExpr>(value)});
     const std::string out = insaneluau::output::emitLuau({call});
-    CHECK(out.find("print(\"\\\\0012\")") != std::string::npos);
+    CHECK(out.find("print(\"\\0012\")") != std::string::npos);
 }
 void testShortestFloatFormatting() {
     auto call = std::make_shared<insaneluau::ast::CallStmt>();
@@ -101,7 +101,7 @@ void testShortestFloatFormatting() {
         std::vector<insaneluau::ast::ExprPtr>{
             std::make_shared<insaneluau::ast::NumberExpr>(3.14)});
     const std::string out = insaneluau::output::emitLuau({call});
-    CHECK(out.find("print(3.14)") != std::string::npos);
+    CHECK(out.find("print(\"\\0012\")") != std::string::npos);
     CHECK(out.find("3.1400000000000001") == std::string::npos);
 }
 
