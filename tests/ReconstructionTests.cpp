@@ -104,6 +104,20 @@ void testNumericForSource() {
     IL_CHECK(r.source.find("for") != std::string::npos);
 }
 
+void testMultipleReturnsAndVarargsSource() {
+    auto bytes = readFixture("multireturns");
+    if (bytes.empty()) { IL_CHECK(false); return; }
+    insaneluau::Decompiler d;
+    auto r = d.decompileBytes(std::string_view(
+        reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    IL_CHECK(r.success);
+    dumpSourceIfMissing("multireturns", r.source, "local first, second");
+    dumpSourceIfMissing("multireturns", r.source, "return ...");
+    IL_CHECK(r.source.find("local first, second") != std::string::npos);
+    IL_CHECK(r.source.find("return ...") != std::string::npos);
+    IL_CHECK(r.source.find("forward(30, 40)") != std::string::npos);
+}
+
 void testClosuresSource() {
     auto bytes = readFixture("closures");
     if (bytes.empty()) { IL_CHECK(false); return; }
@@ -126,6 +140,7 @@ int main() {
     testWhileLoopSource();
     testNumericForSource();
     testClosuresSource();
+    testMultipleReturnsAndVarargsSource();
 #endif
     if (failures) { std::cerr << failures << " failure(s)\n"; return 1; }
     std::cout << "All reconstruction tests passed\n";
