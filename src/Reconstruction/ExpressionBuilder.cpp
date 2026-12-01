@@ -281,6 +281,56 @@ void setRegisterValue(FunctionContext& ctx, ast::Block& out,
     regs.set(reg, std::move(value));
 }
 
+void setMultipleRegisterValues(FunctionContext& ctx, ast::Block& out,
+                               RegisterState& regs,
+                               const ir::Instruction& insn,
+                               std::uint32_t firstReg,
+                               std::uint32_t count,
+                               ast::ExprPtr value) {
+    if (count == 0 || !value)
+        return;
+
+    std::vector<std::string> names;
+    names.reserve(count);
+    bool allTargetsAlreadyExist = true;
+
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const std::uint32_t reg = firstReg + index;
+        const auto* starting = findLocalStartingAt(
+            ctx, reg, insn.pc, insn.pc + insn.size);
+        const auto* active = starting ? nullptr : findActiveLocal(ctx, reg, insn.pc);
+
+        if (starting) {
+            names.push_back(debugLocalName(ctx, *starting));
+            allTargetsAlreadyExist = false;
+        } else if (active) {
+            names.push_back(debugLocalName(ctx, *active));
+        } else {
+            const std::string& existing = ctx.naming.registerName(reg);
+            names.push_back(existing.empty()
+                ? ctx.naming.suggestForRegister(reg)
+                : existing);
+            allTargetsAlreadyExist = false;
+        }
+    }
+
+    if (allTargetsAlreadyExist) {
+        auto assignment = std::make_shared<ast::AssignStmt>();
+        for (const auto& name : names)
+            assignment->targets.push_back(std::make_shared<ast::LocalExpr>(name));
+        assignment->values.push_back(std::move(value));
+        out.push_back(assignment);
+    } else {
+        auto declaration = std::make_shared<ast::LocalAssignStmt>();
+        declaration->names = names;
+        declaration->values.push_back(std::move(value));
+        out.push_back(declaration);
+    }
+
+    for (std::uint32_t index = 0; index < count; ++index)
+        regs.set(firstReg + index, std::make_shared<ast::LocalExpr>(names[index]));
+}
+
 std::shared_ptr<ast::FunctionExpr> functionForProto(
     const FunctionContext& ctx, std::uint32_t protoIndex) {
     if (!ctx.moduleFunctions || protoIndex >= ctx.moduleFunctions->size())
@@ -661,7 +711,7 @@ static bool buildStraightLine(FunctionContext& ctx,
                     regs.clearOpenResult();
                 }
                 auto methodCall = std::make_shared<ast::MethodCallExpr>(
-                    regs.get(insn.b), method, std::move(args));
+                    regs.get(insn.b), method, std::move(args), callInsn.c == 0);
                 // NAMECALL.B is the receiver register, not the destination
                 // of the call result. Renaming it to the method name corrupts
                 // every later use of the receiver.
@@ -671,12 +721,16 @@ static bool buildStraightLine(FunctionContext& ctx,
                     out.push_back(st);
                     regs.invalidate(insn.a);
                     regs.clearOpenResult();
+                } else if (callInsn.c == 0) {
+                    setRegisterValue(ctx, out, regs, callInsn, insn.a,
+                                     std::move(methodCall));
+                    regs.setOpenResult(insn.a);
                 } else {
-                    setRegisterValue(ctx, out, regs, callInsn, insn.a, std::move(methodCall));
-                    if (callInsn.c == 0)
-                        regs.setOpenResult(insn.a);
-                    else
-                        regs.clearOpenResult();
+                    setMultipleRegisterValues(
+                        ctx, out, regs, callInsn, insn.a,
+                        static_cast<std::uint32_t>(callInsn.c - 1),
+                        std::move(methodCall));
+                    regs.clearOpenResult();
                 }
                 ++i;
             }
@@ -701,13 +755,17 @@ static bool buildStraightLine(FunctionContext& ctx,
                 st->call = std::move(call);
                 out.push_back(st);
                 regs.invalidate(insn.a);
-            } else {
-                setRegisterValue(ctx, out, regs, insn, insn.a, std::move(call));
-            }
-            if (multret)
-                regs.setOpenResult(insn.a);
-            else
                 regs.clearOpenResult();
+            } else if (multret) {
+                setRegisterValue(ctx, out, regs, insn, insn.a, std::move(call));
+                regs.setOpenResult(insn.a);
+            } else {
+                setMultipleRegisterValues(
+                    ctx, out, regs, insn, insn.a,
+                    static_cast<std::uint32_t>(insn.c - 1),
+                    std::move(call));
+                regs.clearOpenResult();
+            }
             break;
         }
 
@@ -719,7 +777,10 @@ static bool buildStraightLine(FunctionContext& ctx,
             auto st = std::make_shared<ast::ReturnStmt>();
             if (insn.b != 0) {
                 for (std::uint32_t a = 0; a + 1 < insn.b; ++a)
-                    st->values.push_back(regs.get(static_cast<std::uint8_t>(insn.a + a)));
+                    st->values.push_back(regs.get(static_cast<std::uint32_t>(insn.a) + a));
+            } else {
+                st->values = collectOpenArguments(regs, insn.a);
+                regs.clearOpenResult();
             }
             out.push_back(st);
             break;
@@ -817,13 +878,23 @@ static bool buildStraightLine(FunctionContext& ctx,
         case ir::Opcode::ForGLoop:
             break;
 
-        case ir::Opcode::GetVarArgs:
-            setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::VarargExpr>());
-            if (insn.b == 0)
+        case ir::Opcode::GetVarArgs: {
+            auto values = std::make_shared<ast::VarargExpr>();
+            if (insn.b == 0) {
+                setRegisterValue(ctx, out, regs, insn, insn.a, std::move(values));
                 regs.setOpenResult(insn.a);
-            else
+            } else if (insn.b == 2) {
+                setRegisterValue(ctx, out, regs, insn, insn.a, std::move(values));
                 regs.clearOpenResult();
+            } else if (insn.b > 2) {
+                setMultipleRegisterValues(
+                    ctx, out, regs, insn, insn.a,
+                    static_cast<std::uint32_t>(insn.b - 1),
+                    std::move(values));
+                regs.clearOpenResult();
+            }
             break;
+        }
 
         default:
             break;
