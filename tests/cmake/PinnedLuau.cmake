@@ -13,6 +13,12 @@ message(STATUS "InsaneLuau: fetching Luau ${INSANELUAU_LUAU_REVISION} for fixtur
 
 include(FetchContent)
 
+# Only the compiler library is needed to generate source fixtures. Building
+# upstream Luau's CLI, full analyzer, and its own test suites adds minutes to
+# every CI run without increasing InsaneLuau test coverage.
+set(LUAU_BUILD_CLI OFF CACHE BOOL "Do not build upstream Luau command-line tools" FORCE)
+set(LUAU_BUILD_TESTS OFF CACHE BOOL "Do not build upstream Luau test suites" FORCE)
+
 FetchContent_Declare(
     Luau
     GIT_REPOSITORY https://github.com/luau-lang/luau.git
