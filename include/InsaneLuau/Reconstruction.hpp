@@ -28,6 +28,7 @@ struct FunctionContext {
 
     naming::NamingContext                        naming;
     std::vector<std::shared_ptr<ast::FunctionExpr>> childFunctions;
+    const std::vector<std::shared_ptr<ast::FunctionExpr>>* moduleFunctions = nullptr;
     // Register expressions captured at the end of each basic block, used to
     // rebuild conditions without replacing expressions with generic locals.
     std::vector<std::vector<ast::ExprPtr>> branchRegisterValues;
