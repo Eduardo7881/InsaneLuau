@@ -460,19 +460,16 @@ struct Structurer {
                     for (auto& s : nested) out.push_back(s);
                     cur = join;
                 } else {
-                    auto doStmt = std::make_shared<ast::DoStmt>();
-                    emitStraightLine(cur, doStmt->body);
-                    out.push_back(doStmt);
+                    emitStraightLine(cur, out);
                     cur = cfg.blocks[cur].successors.empty()
                               ? kNoBlock : cfg.blocks[cur].successors[0];
                 }
                 continue;
             }
 
-            // Straight-line block.
-            auto doStmt = std::make_shared<ast::DoStmt>();
-            emitStraightLine(cur, doStmt->body);
-            out.push_back(doStmt);
+            // Ordinary blocks belong to the surrounding function scope.
+            // Wrapping each one in "do ... end" hides reconstructed locals.
+            emitStraightLine(cur, out);
 
             if (isReturn(cur)) break;
 
