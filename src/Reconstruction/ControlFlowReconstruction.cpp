@@ -320,8 +320,15 @@ struct Structurer {
         std::uint32_t base) const {
         for (const auto& block : cfg.blocks) {
             const auto* instruction = lastInsn(block.id);
-            if (!instruction || instruction->opcode != prepOpcode ||
-                instruction->a != base)
+            if (!instruction || instruction->a != base)
+                continue;
+
+            const bool genericPrep = prepOpcode == ir::Opcode::ForGPrep;
+            const bool matchesPrep = instruction->opcode == prepOpcode ||
+                (genericPrep &&
+                 (instruction->opcode == ir::Opcode::ForGPrepInext ||
+                  instruction->opcode == ir::Opcode::ForGPrepNext));
+            if (!matchesPrep)
                 continue;
 
             const auto target = ir::getJumpTarget(*instruction);
@@ -396,9 +403,17 @@ struct Structurer {
 
         // Luau's generic-for register layout is [generator, state, index,
         // variables...]. The generator call receives the first three values.
-        statement->exprs.push_back(loopSetupRegister(setupValues, base));
-        statement->exprs.push_back(loopSetupRegister(setupValues, base + 1));
-        statement->exprs.push_back(loopSetupRegister(setupValues, base + 2));
+        auto generator = loopSetupRegister(setupValues, base);
+        // A final multret call already represents the iterator/state/control
+        // triple as one source expression (most commonly pairs(table)).
+        if (generator && generator->kind == ast::ExprKind::Call &&
+            static_cast<const ast::CallExpr&>(*generator).multret) {
+            statement->exprs.push_back(std::move(generator));
+        } else {
+            statement->exprs.push_back(std::move(generator));
+            statement->exprs.push_back(loopSetupRegister(setupValues, base + 1));
+            statement->exprs.push_back(loopSetupRegister(setupValues, base + 2));
+        }
 
         for (const auto blockId : loop.blocks) {
             ast::Block part;
