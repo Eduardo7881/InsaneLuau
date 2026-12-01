@@ -49,6 +49,7 @@ if (INSANELUAU_LUAU_AVAILABLE)
         while_loop
         roblox_services
         roblox_events
+        multireturns
     )
 
     set(INSANELUAU_FIXTURE_OUTPUTS)
