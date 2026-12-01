@@ -529,6 +529,7 @@ bool reconstructModule(const ir::Module& module,
         if (options.preserveDebugNames)
             ctx.naming.loadDebugNames(proto, chunk);
         ctx.functionName = inferFunctionName(proto, chunk);
+        fnExpr->debugName = ctx.functionName;
 
         // Give VM loop-variable registers meaningful names before block bodies
         // capture register expressions. This keeps body references aligned
