@@ -523,7 +523,7 @@ static bool buildStraightLine(FunctionContext& ctx,
             if (k < proto.constants.size()) {
                 const auto& c = proto.constants[k];
                 // SETTABLEKS encodes the source value in A and the table in B.
-                auto table = regs.getRead(insn.b);
+                auto table = regs.get(insn.b);
                 auto key = std::make_shared<ast::StringExpr>(constantString(*ctx.chunk, c));
                 auto value = regs.getRead(insn.a);
                 if (table && table->kind == ast::ExprKind::Table &&
@@ -549,10 +549,11 @@ static bool buildStraightLine(FunctionContext& ctx,
 
         case ir::Opcode::SetTable: {
             // SETTABLE A B C: R[B][R[C]] = R[A].
-            auto table = regs.getRead(insn.b);
+            auto table = regs.get(insn.b);
             auto value = regs.getRead(insn.a);
             auto key = regs.getRead(insn.c);
-            if (table && table->kind == ast::ExprKind::Table) {
+            if (table && table->kind == ast::ExprKind::Table &&
+                    std::static_pointer_cast<ast::TableExpr>(table)->foldable) {
                 auto literal = std::static_pointer_cast<ast::TableExpr>(table);
                 literal->fields.push_back({std::move(key), std::move(value), false});
             } else {
@@ -573,10 +574,11 @@ static bool buildStraightLine(FunctionContext& ctx,
 
         case ir::Opcode::SetTableN: {
             // SETTABLEN A B C: R[B][C + 1] = R[A].
-            auto table = regs.getRead(insn.b);
+            auto table = regs.get(insn.b);
             auto value = regs.getRead(insn.a);
             auto key = std::make_shared<ast::NumberExpr>(insn.c + 1);
-            if (table && table->kind == ast::ExprKind::Table) {
+            if (table && table->kind == ast::ExprKind::Table &&
+                    std::static_pointer_cast<ast::TableExpr>(table)->foldable) {
                 auto literal = std::static_pointer_cast<ast::TableExpr>(table);
                 const auto arrayCount = static_cast<std::uint32_t>(std::count_if(
                     literal->fields.begin(), literal->fields.end(),
@@ -835,7 +837,8 @@ static bool buildStraightLine(FunctionContext& ctx,
             // SETLIST A B C AUX: table R[A], values start at R[B],
             // count is C - 1, and AUX is the zero-based starting array index.
             auto table = regs.get(insn.a);
-            if (table && table->kind == ast::ExprKind::Table && insn.c > 1) {
+            if (table && table->kind == ast::ExprKind::Table &&
+                std::static_pointer_cast<ast::TableExpr>(table)->foldable && insn.c > 1) {
                 auto literal = std::static_pointer_cast<ast::TableExpr>(table);
                 const std::uint32_t count = static_cast<std::uint32_t>(insn.c - 1);
                 for (std::uint32_t item = 0; item < count; ++item) {
