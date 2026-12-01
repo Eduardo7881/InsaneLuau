@@ -101,6 +101,10 @@ public:
         return exprs_;
     }
 
+    bool hasValue(std::uint32_t reg) const noexcept {
+        return reg < exprs_.size() && static_cast<bool>(exprs_[reg]);
+    }
+
 private:
     naming::NamingContext& naming_;
     std::vector<ast::ExprPtr> exprs_;
@@ -147,6 +151,11 @@ const bytecode::LocalVar* findActiveLocal(const FunctionContext& ctx,
 
 std::string debugLocalName(FunctionContext& ctx,
                            const bytecode::LocalVar& local) {
+    const std::string& lifetimeName =
+        ctx.naming.debugLocalName(local.reg, local.startpc);
+    if (!lifetimeName.empty())
+        return lifetimeName;
+
     const std::string& known = ctx.naming.registerName(local.reg);
     if (!known.empty())
         return known;
@@ -174,10 +183,17 @@ void setRegisterValue(FunctionContext& ctx, ast::Block& out,
 
     if (const auto* local = findActiveLocal(ctx, reg, insn.pc)) {
         const std::string name = debugLocalName(ctx, *local);
-        auto assignment = std::make_shared<ast::AssignStmt>();
-        assignment->targets.push_back(std::make_shared<ast::LocalExpr>(name));
-        assignment->values.push_back(std::move(value));
-        out.push_back(assignment);
+        if (!regs.hasValue(reg)) {
+            auto declaration = std::make_shared<ast::LocalAssignStmt>();
+            declaration->names.push_back(name);
+            declaration->values.push_back(std::move(value));
+            out.push_back(declaration);
+        } else {
+            auto assignment = std::make_shared<ast::AssignStmt>();
+            assignment->targets.push_back(std::make_shared<ast::LocalExpr>(name));
+            assignment->values.push_back(std::move(value));
+            out.push_back(assignment);
+        }
         regs.set(reg, std::make_shared<ast::LocalExpr>(name));
         return;
     }
