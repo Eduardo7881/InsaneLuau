@@ -597,11 +597,11 @@ static bool buildStraightLine(FunctionContext& ctx,
                 const auto& c = proto.constants[insn.aux];
                 switch (c.tag) {
                 case bytecode::ConstantTag::Nil:
-                    regs.set(insn.a, std::make_shared<ast::NilExpr>()); break;
+                    setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::NilExpr>()); break;
                 case bytecode::ConstantTag::Boolean:
-                    regs.set(insn.a, std::make_shared<ast::BoolExpr>(c.boolValue)); break;
+                    setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::BoolExpr>(c.boolValue)); break;
                 case bytecode::ConstantTag::Number:
-                    regs.set(insn.a, std::make_shared<ast::NumberExpr>(c.numberValue)); break;
+                    setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::NumberExpr>(c.numberValue)); break;
                 case bytecode::ConstantTag::String:
                     setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::StringExpr>(constantString(*ctx.chunk, c))); break;
                 default: break;
@@ -618,7 +618,7 @@ static bool buildStraightLine(FunctionContext& ctx,
             // The compact table-template constant layout varies by bytecode
             // version. Preserve the table value without inventing key/value
             // pairs when the reader has not decoded a portable representation.
-            regs.set(insn.a, std::make_shared<ast::TableExpr>());
+            setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::TableExpr>());
             break;
 
         case ir::Opcode::SetList: {
