@@ -97,7 +97,7 @@ public:
         return true;
     }
 
-    // Varint index into the string table, used by constants and debug names.
+    /*
     bool readStringRef(const Chunk& chunk, std::uint32_t& out) {
         if (!readVarInt(out)) return false;
         if (out >= chunk.strings.size()) {
@@ -107,6 +107,33 @@ public:
                 std::to_string(chunk.strings.size()) + ")");
             return false;
         }
+        return true;
+    }
+    */
+
+    bool readStringRef(const Chunk& chunk, std::uint32_t& out) {
+        std::uint32_t encodedIndex = 0;
+
+        if (!readVarInt(encodedIndex))
+            return false;
+
+        // Index 0 represents a missing string reference.
+        if (encodedIndex == 0) {
+            out = std::numeric_limits<std::uint32_t>::max();
+            return true;
+        }
+
+        // Luau string table indices are 1-based.
+        if (encodedIndex > chunk.strings.size()) {
+            diagnostics_.error("IL2012",
+                "String reference " + std::to_string(encodedIndex) +
+                " out of bounds (string table size " +
+                std::to_string(chunk.strings.size()) + ")");
+            return false;
+        }
+
+        // Convert to InsaneLuau's internal 0-based indexing.
+        out = encodedIndex - 1;
         return true;
     }
 
