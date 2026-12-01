@@ -507,7 +507,7 @@ static bool buildStraightLine(FunctionContext& ctx,
             if (k < proto.constants.size()) {
                 const auto& c = proto.constants[k];
                 const std::string key = constantString(*ctx.chunk, c);
-                auto table = regs.get(insn.b);
+                auto table = regs.getRead(insn.b);
                 auto kexpr = std::make_shared<ast::StringExpr>(key);
                 setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::IndexExpr>(
                     std::move(table), std::move(kexpr)));
