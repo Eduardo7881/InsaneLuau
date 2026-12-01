@@ -45,9 +45,11 @@ public:
 
     // The name assigned to a register, if any (may be empty).
     const std::string& registerName(std::uint32_t reg) const;
+    const std::string& debugLocalName(std::uint32_t reg, std::uint32_t startpc) const;
 
 private:
     std::unordered_map<std::uint32_t, std::string> regToName_;
+    std::unordered_map<std::uint64_t, std::string> localLifetimeNames_;
     std::unordered_map<std::uint32_t, std::string> upvalueNames_;
     std::unordered_set<std::string>                usedNames_;
     std::unordered_map<std::string, int>           counters_;
