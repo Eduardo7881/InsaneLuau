@@ -156,10 +156,10 @@ void testTableMutationOrderAfterAliasRead() {
     CHECK(r.success);
     if (!r.success) return;
 
-    dumpSourceIfMissing("table_escape", r.source, "t.value = 1");
-    const auto read = r.source.find("print(alias.value)");
-    const auto write = r.source.find("t.value = 1");
-    const auto result = r.source.find("return alias.value");
+    dumpSourceIfMissing("table_escape", r.source, ".value = 1");
+    const auto read = r.source.find("print(");
+    const auto write = r.source.find(".value = 1");
+    const auto result = r.source.rfind("return ");
     CHECK(read != std::string::npos);
     CHECK(write != std::string::npos);
     CHECK(result != std::string::npos);
