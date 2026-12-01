@@ -84,6 +84,16 @@ void testMethodCall() {
     CHECK(out.find("player:GetService(\"Players\")") != std::string::npos);
 }
 
+void testDecimalEscapesAreUnambiguous() {
+    const std::string value("\\1" "2", 2);
+    auto call = std::make_shared<insaneluau::ast::CallStmt>();
+    call->call = std::make_shared<insaneluau::ast::CallExpr>(
+        std::make_shared<insaneluau::ast::GlobalExpr>("print"),
+        std::vector<insaneluau::ast::ExprPtr>{
+            std::make_shared<insaneluau::ast::StringExpr>(value)});
+    const std::string out = insaneluau::output::emitLuau({call});
+    CHECK(out.find("print(\"\\\\0012\")") != std::string::npos);
+}
 void testShortestFloatFormatting() {
     auto call = std::make_shared<insaneluau::ast::CallStmt>();
     call->call = std::make_shared<insaneluau::ast::CallExpr>(
@@ -143,6 +153,7 @@ int main() {
     testNumericForStepOmitted();
     testPrecedence();
     testMethodCall();
+    testDecimalEscapesAreUnambiguous();
     testShortestFloatFormatting();
     testNestedFunctionExpressionFormatting();
     testNamingSanitize();
