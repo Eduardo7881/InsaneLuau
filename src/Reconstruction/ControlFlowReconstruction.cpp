@@ -29,6 +29,53 @@ ast::ExprPtr makeComparison(ast::BinOp op, ast::ExprPtr lhs, ast::ExprPtr rhs) {
     return std::make_shared<ast::BinaryExpr>(op, std::move(lhs), std::move(rhs));
 }
 
+// The numeric-for VM layout is [limit, step, index, variable]. The source
+// variable normally aliases the index register, but the compiler copies it
+// into a separate register when its lifetime/capture requires one.
+std::uint32_t numericForEntryBlock(const ir::ControlFlowGraph& cfg,
+                                   const ir::NaturalLoop& loop) {
+    std::uint32_t entry = kNoBlock;
+    std::uint32_t earliestPc = 0xFFFFFFFFu;
+    for (const auto blockId : loop.blocks) {
+        if (blockId >= cfg.blocks.size()) continue;
+        if (cfg.blocks[blockId].startPc < earliestPc) {
+            earliestPc = cfg.blocks[blockId].startPc;
+            entry = blockId;
+        }
+    }
+    return entry;
+}
+
+const ir::Instruction* numericForVariableCopy(
+    const ir::Function& fn, const ir::ControlFlowGraph& cfg,
+    const ir::NaturalLoop& loop, std::uint32_t base) {
+    const auto entry = numericForEntryBlock(cfg, loop);
+    if (entry == kNoBlock || entry >= cfg.blocks.size())
+        return nullptr;
+
+    const auto& block = cfg.blocks[entry];
+    if (block.instructionIndices.empty())
+        return nullptr;
+
+    const auto index = block.instructionIndices.front();
+    if (index >= fn.instructions.size())
+        return nullptr;
+
+    const auto& first = fn.instructions[index];
+    if (first.opcode == ir::Opcode::Move &&
+        first.b == base + 2 && first.a != base + 2)
+        return &first;
+    return nullptr;
+}
+
+std::uint32_t numericForVariableRegister(
+    const ir::Function& fn, const ir::ControlFlowGraph& cfg,
+    const ir::NaturalLoop& loop, std::uint32_t base) {
+    if (const auto* copy = numericForVariableCopy(fn, cfg, loop, base))
+        return copy->a;
+    return base + 2;
+}
+
 // Structurer ----------------------------------------------------------------
 
 struct Structurer {
@@ -363,7 +410,13 @@ struct Structurer {
 
         const std::uint32_t base = instruction->a;
         const auto setupValues = loopSetupValues(loop, ir::Opcode::ForNPrep, base);
-        const std::string variable = ctx.naming.suggestForRegister(base + 3);
+        const auto variableReg =
+            numericForVariableRegister(fn, cfg, loop, base);
+        const auto* variableCopy =
+            numericForVariableCopy(fn, cfg, loop, base);
+        const auto entryBlock = numericForEntryBlock(cfg, loop);
+        const std::string variable =
+            ctx.naming.suggestForRegister(variableReg);
         auto statement = std::make_shared<ast::NumericForStmt>();
         statement->var = variable;
         // FORNPREP initializes [limit, step, index, variable]. Reuse the
@@ -374,6 +427,19 @@ struct Structurer {
         statement->step = loopSetupRegister(setupValues, base + 1);
 
         for (const auto blockId : loop.blocks) {
+            if (variableCopy && blockId == entryBlock) {
+                // This MOVE is compiler scaffolding, not a source assignment:
+                // the for statement already binds the source variable.
+                if (!consumed.insert(blockId).second)
+                    continue;
+                if (blockId < blockBodies.size()) {
+                    const auto& statements = blockBodies[blockId];
+                    for (std::size_t index = 1; index < statements.size(); ++index)
+                        statement->body.push_back(statements[index]);
+                }
+                continue;
+            }
+
             ast::Block part;
             emitStraightLine(blockId, part);
             for (const auto& item : part) statement->body.push_back(item);
@@ -643,9 +709,11 @@ bool reconstructModule(const ir::Module& module,
 
             const std::uint32_t base = loopInstruction->a;
             if (loopInstruction->opcode == ir::Opcode::ForNLoop) {
-                if (ctx.naming.registerName(base + 3).empty()) {
+                const auto variableReg =
+                    numericForVariableRegister(fn, cfa.cfg, loop, base);
+                if (ctx.naming.registerName(variableReg).empty()) {
                     const auto loopName = ctx.naming.suggestForLoopIndex();
-                    ctx.naming.suggestForRegister(base + 3, loopName);
+                    ctx.naming.suggestForRegister(variableReg, loopName);
                 }
             } else {
                 std::uint32_t variableCount = loopInstruction->aux & 0xffu;
