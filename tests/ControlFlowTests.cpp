@@ -185,7 +185,7 @@ void testGenericForPrepVariantsHaveBodyAndExitEdges() {
     for (const auto prepOpcode : {Opcode::ForGPrep, Opcode::ForGPrepInext,
                                   Opcode::ForGPrepNext}) {
         auto fn = makeFunction({
-            I(prepOpcode, 0, 1, 0, 0, 0, 2),
+            I(prepOpcode, 0, 1, 0, 0, 0, 3), // skip the two-word FORGLOOP
             I(Opcode::Move, 1, 1),
             I(Opcode::ForGLoop, 2, 2, 0, 0, 0, -2),
             I(Opcode::Return, 4, 1),
