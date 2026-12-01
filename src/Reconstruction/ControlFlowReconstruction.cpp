@@ -502,13 +502,18 @@ bool reconstructModule(const ir::Module& module,
     outFunctions.clear();
     outFunctions.resize(module.functions.size());
 
-    // Build child-first so NEWCLOSURE can capture completed function exprs.
+    // Allocate every function expression before reconstructing any body.
+    // A prototype may reference a child whose index is not greater than its
+    // own, so construction order must not determine closure availability.
+    for (auto& function : outFunctions)
+        function = std::make_shared<ast::FunctionExpr>();
+
     for (std::size_t idx = module.functions.size(); idx-- > 0;) {
         const auto& fn  = module.functions[idx];
         const auto& cfa = analysis.functions[idx];
         const auto& proto = *chunk.prototypes[idx];
 
-        auto fnExpr = std::make_shared<ast::FunctionExpr>();
+        auto fnExpr = outFunctions[idx];
         fnExpr->vararg = (fn.isVararg != 0);
 
         FunctionContext ctx;
@@ -597,7 +602,6 @@ bool reconstructModule(const ir::Module& module,
         if (structured.empty()) structured = straight;
 
         fnExpr->body = std::move(structured);
-        outFunctions[idx] = fnExpr;
     }
 
     if (module.mainFunctionIndex < outFunctions.size())
