@@ -412,9 +412,6 @@ struct Structurer {
         const auto setupValues = loopSetupValues(loop, ir::Opcode::ForNPrep, base);
         const auto variableReg =
             numericForVariableRegister(fn, cfg, loop, base);
-        const auto* variableCopy =
-            numericForVariableCopy(fn, cfg, loop, base);
-        const auto entryBlock = numericForEntryBlock(cfg, loop);
         const std::string variable =
             ctx.naming.suggestForRegister(variableReg);
         auto statement = std::make_shared<ast::NumericForStmt>();
@@ -426,20 +423,9 @@ struct Structurer {
         statement->limit = loopSetupRegister(setupValues, base);
         statement->step = loopSetupRegister(setupValues, base + 1);
 
+        // buildFunctionBlockBodies has already removed the compiler-generated
+        // index-to-variable MOVE, so emit the reconstructed source body intact.
         for (const auto blockId : loop.blocks) {
-            if (variableCopy && blockId == entryBlock) {
-                // This MOVE is compiler scaffolding, not a source assignment:
-                // the for statement already binds the source variable.
-                if (!consumed.insert(blockId).second)
-                    continue;
-                if (blockId < blockBodies.size()) {
-                    const auto& statements = blockBodies[blockId];
-                    for (std::size_t index = 1; index < statements.size(); ++index)
-                        statement->body.push_back(statements[index]);
-                }
-                continue;
-            }
-
             ast::Block part;
             emitStraightLine(blockId, part);
             for (const auto& item : part) statement->body.push_back(item);
