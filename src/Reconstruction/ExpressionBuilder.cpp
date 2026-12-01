@@ -106,6 +106,92 @@ private:
     std::vector<ast::ExprPtr> exprs_;
 };
 
+const bytecode::LocalVar* findLocalStartingAt(const FunctionContext& ctx,
+                                               std::uint32_t reg,
+                                               std::uint32_t pc,
+                                               std::uint32_t nextPc) {
+    if (!ctx.options || !ctx.options->preserveDebugNames ||
+        !ctx.proto || !ctx.chunk || reg < ctx.irFn->numParams)
+        return nullptr;
+
+    for (const auto& local : ctx.proto->debug.locals) {
+        if (local.reg != reg || local.nameIndex >= ctx.chunk->strings.size())
+            continue;
+        if (local.endpc <= local.startpc)
+            continue;
+        if (local.startpc == pc || local.startpc == nextPc)
+            return &local;
+    }
+    return nullptr;
+}
+
+const bytecode::LocalVar* findActiveLocal(const FunctionContext& ctx,
+                                          std::uint32_t reg,
+                                          std::uint32_t pc) {
+    if (!ctx.options || !ctx.options->preserveDebugNames ||
+        !ctx.proto || !ctx.chunk || reg < ctx.irFn->numParams)
+        return nullptr;
+
+    const bytecode::LocalVar* best = nullptr;
+    for (const auto& local : ctx.proto->debug.locals) {
+        if (local.reg != reg || local.nameIndex >= ctx.chunk->strings.size())
+            continue;
+        if (local.startpc <= pc && pc < local.endpc) {
+            if (!best || (local.endpc - local.startpc) <
+                         (best->endpc - best->startpc))
+                best = &local;
+        }
+    }
+    return best;
+}
+
+std::string debugLocalName(FunctionContext& ctx,
+                           const bytecode::LocalVar& local) {
+    const std::string& known = ctx.naming.registerName(local.reg);
+    if (!known.empty())
+        return known;
+
+    const std::string& raw = ctx.chunk->strings[local.nameIndex];
+    return ctx.naming.suggestForRegister(local.reg, raw);
+}
+
+// Write a VM register while recovering source-level local declarations from
+// debug lifetimes. Debug local start PCs can point at the producing instruction
+// or the instruction immediately following it, so accept both boundaries.
+void setRegisterValue(FunctionContext& ctx, ast::Block& out,
+                      RegisterState& regs, const ir::Instruction& insn,
+                      std::uint32_t reg, ast::ExprPtr value) {
+    if (const auto* local = findLocalStartingAt(
+            ctx, reg, insn.pc, insn.pc + insn.size)) {
+        const std::string name = debugLocalName(ctx, *local);
+        auto declaration = std::make_shared<ast::LocalAssignStmt>();
+        declaration->names.push_back(name);
+        declaration->values.push_back(std::move(value));
+        out.push_back(declaration);
+        regs.set(reg, std::make_shared<ast::LocalExpr>(name));
+        return;
+    }
+
+    if (const auto* local = findActiveLocal(ctx, reg, insn.pc)) {
+        const std::string name = debugLocalName(ctx, *local);
+        auto assignment = std::make_shared<ast::AssignStmt>();
+        assignment->targets.push_back(std::make_shared<ast::LocalExpr>(name));
+        assignment->values.push_back(std::move(value));
+        out.push_back(assignment);
+        regs.set(reg, std::make_shared<ast::LocalExpr>(name));
+        return;
+    }
+
+    regs.set(reg, std::move(value));
+}
+
+std::shared_ptr<ast::FunctionExpr> functionForProto(
+    const FunctionContext& ctx, std::uint32_t protoIndex) {
+    if (!ctx.moduleFunctions || protoIndex >= ctx.moduleFunctions->size())
+        return nullptr;
+    return (*ctx.moduleFunctions)[protoIndex];
+}
+
 } // namespace
 
 std::string inferFunctionName(const bytecode::Prototype& proto,
@@ -138,15 +224,15 @@ static bool buildStraightLine(FunctionContext& ctx,
             break;
 
         case ir::Opcode::LoadNil:
-            regs.set(insn.a, std::make_shared<ast::NilExpr>());
+            setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::NilExpr>());
             break;
 
         case ir::Opcode::LoadB:
-            regs.set(insn.a, std::make_shared<ast::BoolExpr>(insn.b != 0));
+            setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::BoolExpr>(insn.b != 0));
             break;
 
         case ir::Opcode::LoadN:
-            regs.set(insn.a, std::make_shared<ast::NumberExpr>(insn.d));
+            setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::NumberExpr>(insn.d));
             break;
 
         case ir::Opcode::LoadK: {
@@ -156,13 +242,13 @@ static bool buildStraightLine(FunctionContext& ctx,
             const auto& c = proto.constants[k];
             switch (c.tag) {
             case bytecode::ConstantTag::Nil:
-                regs.set(insn.a, std::make_shared<ast::NilExpr>()); break;
+                setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::NilExpr>()); break;
             case bytecode::ConstantTag::Boolean:
-                regs.set(insn.a, std::make_shared<ast::BoolExpr>(c.boolValue)); break;
+                setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::BoolExpr>(c.boolValue)); break;
             case bytecode::ConstantTag::Number:
-                regs.set(insn.a, std::make_shared<ast::NumberExpr>(c.numberValue)); break;
+                setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::NumberExpr>(c.numberValue)); break;
             case bytecode::ConstantTag::String:
-                regs.set(insn.a, std::make_shared<ast::StringExpr>(
+                setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::StringExpr>(
                     constantString(*ctx.chunk, c))); break;
             default: break;
             }
@@ -170,11 +256,11 @@ static bool buildStraightLine(FunctionContext& ctx,
         }
 
         case ir::Opcode::Move:
-            regs.set(insn.a, regs.get(insn.b));
+            setRegisterValue(ctx, out, regs, insn, insn.a, regs.get(insn.b));
             break;
 
         case ir::Opcode::GetUpval:
-            regs.set(insn.a, std::make_shared<ast::UpvalueExpr>(
+            setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::UpvalueExpr>(
                 ctx.naming.suggestForUpvalue(insn.b)));
             break;
 
@@ -193,7 +279,7 @@ static bool buildStraightLine(FunctionContext& ctx,
             if (k < proto.constants.size()) {
                 const auto& c = proto.constants[k];
                 const std::string name = constantString(*ctx.chunk, c);
-                regs.set(insn.a, std::make_shared<ast::GlobalExpr>(name));
+                setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::GlobalExpr>(name));
                 if (!name.empty() && ctx.options && ctx.options->semanticNaming)
                     ctx.naming.suggestForRegister(insn.a, lastComponent(name));
             }
@@ -218,7 +304,7 @@ static bool buildStraightLine(FunctionContext& ctx,
             std::string path;
             if (decodeImportPath(*ctx.proto, *ctx.chunk, insn.d,
                                  insn.aux, path)) {
-                regs.set(insn.a, std::make_shared<ast::GlobalExpr>(path));
+                setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::GlobalExpr>(path));
                 if (ctx.options && ctx.options->semanticNaming)
                     ctx.naming.suggestForRegister(insn.a, lastComponent(path));
             } else {
@@ -243,7 +329,7 @@ static bool buildStraightLine(FunctionContext& ctx,
                 const std::string key = constantString(*ctx.chunk, c);
                 auto table = regs.get(insn.b);
                 auto kexpr = std::make_shared<ast::StringExpr>(key);
-                regs.set(insn.a, std::make_shared<ast::IndexExpr>(
+                setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::IndexExpr>(
                     std::move(table), std::move(kexpr)));
                 if (ctx.options && ctx.options->semanticNaming)
                     ctx.naming.suggestForRegister(insn.a, key);
@@ -275,7 +361,7 @@ static bool buildStraightLine(FunctionContext& ctx,
         }
 
         case ir::Opcode::GetTable: {
-            regs.set(insn.a, std::make_shared<ast::IndexExpr>(
+            setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::IndexExpr>(
                 regs.get(insn.b), regs.get(insn.c)));
             break;
         }
@@ -300,7 +386,7 @@ static bool buildStraightLine(FunctionContext& ctx,
 
         case ir::Opcode::GetTableN:
             // Luau's numeric table opcodes store an index-minus-one in C.
-            regs.set(insn.a, std::make_shared<ast::IndexExpr>(
+            setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::IndexExpr>(
                 regs.get(insn.b), std::make_shared<ast::NumberExpr>(insn.c + 1)));
             break;
 
@@ -341,7 +427,7 @@ static bool buildStraightLine(FunctionContext& ctx,
             if (insn.opcode == ir::Opcode::Mod)  op = ast::BinOp::Mod;
             if (insn.opcode == ir::Opcode::Pow)  op = ast::BinOp::Pow;
             if (insn.opcode == ir::Opcode::IDiv) op = ast::BinOp::IDiv;
-            regs.set(insn.a, std::make_shared<ast::BinaryExpr>(
+            setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::BinaryExpr>(
                 op, regs.get(insn.b), regs.get(insn.c)));
             break;
         }
@@ -384,13 +470,13 @@ static bool buildStraightLine(FunctionContext& ctx,
             case ir::Opcode::IDivK: op = ast::BinOp::IDiv; break;
             default: break;
             }
-            regs.set(insn.a, std::make_shared<ast::BinaryExpr>(op, regs.get(insn.b), rhs));
+            setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::BinaryExpr>(op, regs.get(insn.b), rhs));
             break;
         }
 
         case ir::Opcode::And:
         case ir::Opcode::Or:
-            regs.set(insn.a, std::make_shared<ast::BinaryExpr>(
+            setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::BinaryExpr>(
                 insn.opcode == ir::Opcode::And ? ast::BinOp::And : ast::BinOp::Or,
                 regs.get(insn.b), regs.get(insn.c)));
             break;
@@ -410,7 +496,7 @@ static bool buildStraightLine(FunctionContext& ctx,
             }
             if (lhs) {
                 const auto op = insn.opcode == ir::Opcode::SubRk ? ast::BinOp::Sub : ast::BinOp::Div;
-                regs.set(insn.a, std::make_shared<ast::BinaryExpr>(op, lhs, regs.get(insn.c)));
+                setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::BinaryExpr>(op, lhs, regs.get(insn.c)));
             }
             break;
         }
@@ -421,20 +507,20 @@ static bool buildStraightLine(FunctionContext& ctx,
                 value = std::make_shared<ast::BinaryExpr>(
                     ast::BinOp::Concat, std::move(value), regs.get(r));
             }
-            regs.set(insn.a, std::move(value));
+            setRegisterValue(ctx, out, regs, insn, insn.a, std::move(value));
             break;
         }
 
         case ir::Opcode::Not:
-            regs.set(insn.a, std::make_shared<ast::UnaryExpr>(
+            setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::UnaryExpr>(
                 ast::UnOp::Not, regs.get(insn.b)));
             break;
         case ir::Opcode::Minus:
-            regs.set(insn.a, std::make_shared<ast::UnaryExpr>(
+            setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::UnaryExpr>(
                 ast::UnOp::Neg, regs.get(insn.b)));
             break;
         case ir::Opcode::Length:
-            regs.set(insn.a, std::make_shared<ast::UnaryExpr>(
+            setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::UnaryExpr>(
                 ast::UnOp::Len, regs.get(insn.b)));
             break;
 
@@ -464,7 +550,7 @@ static bool buildStraightLine(FunctionContext& ctx,
                     out.push_back(st);
                     regs.invalidate(insn.a);
                 } else {
-                    regs.set(insn.a, std::move(methodCall));
+                    setRegisterValue(ctx, out, regs, callInsn, insn.a, std::move(methodCall));
                 }
                 ++i;
             }
@@ -486,12 +572,16 @@ static bool buildStraightLine(FunctionContext& ctx,
                 out.push_back(st);
                 regs.invalidate(insn.a);
             } else {
-                regs.set(insn.a, std::move(call));
+                setRegisterValue(ctx, out, regs, insn, insn.a, std::move(call));
             }
             break;
         }
 
         case ir::Opcode::Return: {
+            // The compiler appends an empty terminal RETURN to every function.
+            // It is equivalent to falling off the end and should not be emitted.
+            if (insn.b == 1 && insn.pc + insn.size >= ctx.proto->code.size())
+                break;
             auto st = std::make_shared<ast::ReturnStmt>();
             if (insn.b != 0) {
                 for (std::uint32_t a = 0; a + 1 < insn.b; ++a)
@@ -513,7 +603,7 @@ static bool buildStraightLine(FunctionContext& ctx,
                 case bytecode::ConstantTag::Number:
                     regs.set(insn.a, std::make_shared<ast::NumberExpr>(c.numberValue)); break;
                 case bytecode::ConstantTag::String:
-                    regs.set(insn.a, std::make_shared<ast::StringExpr>(constantString(*ctx.chunk, c))); break;
+                    setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::StringExpr>(constantString(*ctx.chunk, c))); break;
                 default: break;
                 }
             }
@@ -521,7 +611,7 @@ static bool buildStraightLine(FunctionContext& ctx,
         }
 
         case ir::Opcode::NewTable:
-            regs.set(insn.a, std::make_shared<ast::TableExpr>());
+            setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::TableExpr>());
             break;
 
         case ir::Opcode::DupTable:
@@ -557,12 +647,23 @@ static bool buildStraightLine(FunctionContext& ctx,
         case ir::Opcode::NewClosure: {
             const std::uint32_t child = static_cast<std::uint32_t>(insn.d);
             if (child < ctx.childFunctions.size() && ctx.childFunctions[child])
-                regs.set(insn.a, ctx.childFunctions[child]);
+                setRegisterValue(ctx, out, regs, insn, insn.a, ctx.childFunctions[child]);
+            break;
+        }
+
+        case ir::Opcode::DupClosure: {
+            if (insn.d < 0 ||
+                static_cast<std::size_t>(insn.d) >= ctx.proto->constants.size())
+                break;
+            const auto& constant = ctx.proto->constants[static_cast<std::size_t>(insn.d)];
+            if (constant.tag != bytecode::ConstantTag::Closure)
+                break;
+            if (auto function = functionForProto(ctx, constant.protoIndex))
+                setRegisterValue(ctx, out, regs, insn, insn.a, function);
             break;
         }
 
         case ir::Opcode::Capture:
-        case ir::Opcode::DupClosure:
         case ir::Opcode::PrepVarArgs:
         case ir::Opcode::CloseUpvals:
         case ir::Opcode::FastCall:
@@ -580,7 +681,7 @@ static bool buildStraightLine(FunctionContext& ctx,
             break;
 
         case ir::Opcode::GetVarArgs:
-            regs.set(insn.a, std::make_shared<ast::VarargExpr>());
+            setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::VarargExpr>());
             break;
 
         default:
