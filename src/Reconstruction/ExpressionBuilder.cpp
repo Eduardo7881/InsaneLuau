@@ -144,15 +144,19 @@ private:
 // open-result producer. The multret expression itself is emitted as the final
 // argument, where Luau expands its complete return-value list.
 static std::vector<ast::ExprPtr> collectOpenArguments(
-    RegisterState& regs, ast::Block& out, std::uint32_t first) {
+    RegisterState& regs, ast::Block& out, std::uint32_t first,
+    bool materializeTables = true) {
     std::vector<ast::ExprPtr> args;
     if (!regs.hasOpenResult() || regs.openResultReg() < first)
         return args;
 
     const std::uint32_t last = regs.openResultReg();
     args.reserve(static_cast<std::size_t>(last - first) + 1);
-    for (std::uint32_t reg = first; reg <= last; ++reg)
-        args.push_back(regs.getRead(reg, out));
+    for (std::uint32_t reg = first; reg <= last; ++reg) {
+        args.push_back(materializeTables
+            ? regs.getRead(reg, out)
+            : regs.get(reg));
+    }
     return args;
 }
 
@@ -814,9 +818,9 @@ static bool buildStraightLine(FunctionContext& ctx,
             auto st = std::make_shared<ast::ReturnStmt>();
             if (insn.b != 0) {
                 for (std::uint32_t a = 0; a + 1 < insn.b; ++a)
-                    st->values.push_back(regs.getRead(static_cast<std::uint32_t>(insn.a) + a, out));
+                    st->values.push_back(regs.get(static_cast<std::uint32_t>(insn.a) + a));
             } else {
-                st->values = collectOpenArguments(regs, out, insn.a);
+                st->values = collectOpenArguments(regs, out, insn.a, false);
                 regs.clearOpenResult();
             }
             out.push_back(st);
