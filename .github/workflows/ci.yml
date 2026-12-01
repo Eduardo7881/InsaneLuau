@@ -22,6 +22,7 @@ jobs:
           -DINSANELUAU_BUILD_ROUNDTRIP_TEST=ON
           -DINSANELUAU_WITH_LUAU_FIXTURES=ON
           -DINSANELUAU_WITH_LUAU_VALIDATION=OFF
+          -DCMAKE_CXX_FLAGS="-include cstdint"
 
       - name: Build
         run: cmake --build build --parallel 2
