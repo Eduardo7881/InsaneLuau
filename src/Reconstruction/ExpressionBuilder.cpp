@@ -892,6 +892,9 @@ static bool buildStraightLine(FunctionContext& ctx,
                     static_cast<std::uint32_t>(insn.b - 1),
                     std::move(values));
                 regs.clearOpenResult();
+            } else {
+                // B == 1 requests zero results.
+                regs.clearOpenResult();
             }
             break;
         }
