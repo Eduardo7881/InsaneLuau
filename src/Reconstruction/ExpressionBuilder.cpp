@@ -105,19 +105,30 @@ public:
         return reg < exprs_.size() && static_cast<bool>(exprs_[reg]);
     }
 
+    void setOpenResult(std::uint32_t reg) noexcept { openResultReg_ = reg; }
+    bool hasOpenResult() const noexcept { return openResultReg_ != kNoRegister; }
+    std::uint32_t openResultReg() const noexcept { return openResultReg_; }
+    void clearOpenResult() noexcept { openResultReg_ = kNoRegister; }
+
 private:
+    static constexpr std::uint32_t kNoRegister = 0xFFFFFFFFu;
     naming::NamingContext& naming_;
     std::vector<ast::ExprPtr> exprs_;
+    std::uint32_t openResultReg_ = kNoRegister;
 };
 
-// B == 0 on CALL means arguments extend to the current open top. The
-// common nested-call pattern (f(g(x))) leaves the multret call in A+1.
-// Register writes are sequential in this linear reconstruction, so collect
-// the contiguous initialized argument range rather than silently dropping it.
+// CALL B == 0 consumes registers up to the top established by a preceding
+// open-result producer. The multret expression itself is emitted as the final
+// argument, where Luau expands its complete return-value list.
 static std::vector<ast::ExprPtr> collectOpenArguments(
-    RegisterState& regs, std::uint32_t first, std::uint32_t limit) {
+    RegisterState& regs, std::uint32_t first) {
     std::vector<ast::ExprPtr> args;
-    for (std::uint32_t reg = first; reg < limit && regs.hasValue(reg); ++reg)
+    if (!regs.hasOpenResult() || regs.openResultReg() < first)
+        return args;
+
+    const std::uint32_t last = regs.openResultReg();
+    args.reserve(static_cast<std::size_t>(last - first) + 1);
+    for (std::uint32_t reg = first; reg <= last; ++reg)
         args.push_back(regs.get(reg));
     return args;
 }
@@ -161,6 +172,32 @@ const bytecode::LocalVar* findActiveLocal(const FunctionContext& ctx,
     return best;
 }
 
+std::uint32_t closureLocalStartBoundary(
+    const FunctionContext& ctx, const ir::Instruction& insn) {
+    std::uint32_t childProtoIndex = 0xFFFFFFFFu;
+
+    if (insn.opcode == ir::Opcode::NewClosure && insn.d >= 0) {
+        const auto childOperand = static_cast<std::uint32_t>(insn.d);
+        if (ctx.proto && childOperand < ctx.proto->childIndices.size())
+            childProtoIndex = ctx.proto->childIndices[childOperand];
+        else
+            childProtoIndex = childOperand;
+    } else if (insn.opcode == ir::Opcode::DupClosure && insn.d >= 0 &&
+               static_cast<std::size_t>(insn.d) < ctx.proto->constants.size()) {
+        const auto& constant = ctx.proto->constants[static_cast<std::size_t>(insn.d)];
+        if (constant.tag == bytecode::ConstantTag::Closure)
+            childProtoIndex = constant.protoIndex;
+    }
+
+    std::uint32_t captureCount = 0;
+    if (ctx.chunk && childProtoIndex < ctx.chunk->prototypes.size())
+        captureCount = ctx.chunk->prototypes[childProtoIndex]->numUpvalues;
+
+    // NEWCLOSURE/DUPCLOSURE is followed by one CAPTURE instruction per
+    // captured upvalue. Debug local lifetimes commonly begin after those words.
+    return insn.pc + 1 + captureCount;
+}
+
 std::string debugLocalName(FunctionContext& ctx,
                            const bytecode::LocalVar& local) {
     const std::string& lifetimeName =
@@ -186,7 +223,7 @@ bool emitNamedFunctionDeclaration(ast::Block& out,
         return false;
 
     const auto function = std::static_pointer_cast<ast::FunctionExpr>(value);
-    if (function->debugName.empty() || function->debugName != name)
+    if (!function->debugName.empty() && function->debugName != name)
         return false;
 
     auto declaration = std::make_shared<ast::FunctionDeclStmt>();
@@ -214,8 +251,13 @@ void emitLocalDeclaration(ast::Block& out, const std::string& name,
 void setRegisterValue(FunctionContext& ctx, ast::Block& out,
                       RegisterState& regs, const ir::Instruction& insn,
                       std::uint32_t reg, ast::ExprPtr value) {
+    const std::uint32_t localStartBoundary =
+        (insn.opcode == ir::Opcode::NewClosure ||
+         insn.opcode == ir::Opcode::DupClosure)
+            ? closureLocalStartBoundary(ctx, insn)
+            : insn.pc + insn.size;
     if (const auto* local = findLocalStartingAt(
-            ctx, reg, insn.pc, insn.pc + insn.size)) {
+            ctx, reg, insn.pc, localStartBoundary)) {
         const std::string name = debugLocalName(ctx, *local);
         emitLocalDeclaration(out, name, std::move(value));
         regs.set(reg, std::make_shared<ast::LocalExpr>(name));
@@ -270,7 +312,7 @@ std::shared_ptr<ast::FunctionExpr> functionForChild(
 
 std::string inferFunctionName(const bytecode::Prototype& proto,
                               const bytecode::Chunk& chunk) {
-    if (proto.debug.present && proto.debug.debugNameIndex < chunk.strings.size()) {
+    if (proto.debug.debugNameIndex < chunk.strings.size()) {
         const std::string& n = chunk.strings[proto.debug.debugNameIndex];
         if (!n.empty()) return n;
     }
@@ -615,8 +657,8 @@ static bool buildStraightLine(FunctionContext& ctx,
                 } else {
                     // Open argument list: the final argument may be a multret call.
                     args = collectOpenArguments(
-                        regs, static_cast<std::uint32_t>(insn.a) + 2,
-                        ctx.proto->maxStackSize);
+                        regs, static_cast<std::uint32_t>(insn.a) + 2);
+                    regs.clearOpenResult();
                 }
                 auto methodCall = std::make_shared<ast::MethodCallExpr>(
                     regs.get(insn.b), method, std::move(args));
@@ -643,8 +685,8 @@ static bool buildStraightLine(FunctionContext& ctx,
                     args.push_back(regs.get(static_cast<std::uint32_t>(insn.a) + 1 + a));
             } else {
                 args = collectOpenArguments(
-                    regs, static_cast<std::uint32_t>(insn.a) + 1,
-                    ctx.proto->maxStackSize);
+                    regs, static_cast<std::uint32_t>(insn.a) + 1);
+                regs.clearOpenResult();
             }
             const bool multret = (insn.c == 0);
             auto call = std::make_shared<ast::CallExpr>(
@@ -657,6 +699,10 @@ static bool buildStraightLine(FunctionContext& ctx,
             } else {
                 setRegisterValue(ctx, out, regs, insn, insn.a, std::move(call));
             }
+            if (multret)
+                regs.setOpenResult(insn.a);
+            else
+                regs.clearOpenResult();
             break;
         }
 
@@ -768,6 +814,10 @@ static bool buildStraightLine(FunctionContext& ctx,
 
         case ir::Opcode::GetVarArgs:
             setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::VarargExpr>());
+            if (insn.b == 0)
+                regs.setOpenResult(insn.a);
+            else
+                regs.clearOpenResult();
             break;
 
         default:
