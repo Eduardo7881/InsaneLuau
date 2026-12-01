@@ -101,7 +101,7 @@ void testShortestFloatFormatting() {
         std::vector<insaneluau::ast::ExprPtr>{
             std::make_shared<insaneluau::ast::NumberExpr>(3.14)});
     const std::string out = insaneluau::output::emitLuau({call});
-    CHECK(out.find("print(\"\\0012\")") != std::string::npos);
+    CHECK(out.find("print(3.14)") != std::string::npos);
     CHECK(out.find("3.1400000000000001") == std::string::npos);
 }
 
