@@ -19,12 +19,14 @@ option(INSANELUAU_BUILD_FUZZERS          "Build fuzz targets"                   
 option(INSANELUAU_BUILD_BENCHMARKS       "Build benchmark harness"                        OFF)
 option(INSANELUAU_WITH_LUAU_FIXTURES     "Fetch pinned Luau to generate test fixtures"    OFF)
 option(INSANELUAU_WITH_LUAU_VALIDATION   "Enable output validation via Luau parser"       OFF)
+option(INSANELUAU_BUILD_ROUNDTRIP_TEST   "Build source-to-bytecode-to-source test CLI" OFF)
 option(INSANELUAU_WARNINGS_AS_ERRORS     "Treat warnings as errors"                       OFF)
 
 set(INSANELUAU_LUAU_AVAILABLE FALSE)
 if (INSANELUAU_WITH_LUAU_VALIDATION OR
     (INSANELUAU_BUILD_TESTS AND INSANELUAU_WITH_LUAU_FIXTURES) OR
-    INSANELUAU_BUILD_BENCHMARKS)
+    INSANELUAU_BUILD_BENCHMARKS OR
+    INSANELUAU_BUILD_ROUNDTRIP_TEST)
     include(${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/PinnedLuau.cmake)
 endif()
 

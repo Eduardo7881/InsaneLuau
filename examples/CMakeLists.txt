@@ -17,3 +17,28 @@ if (INSANELUAU_BUILD_TESTS)
         NAME insaneluau_cli_help
         COMMAND insaneluau_file_decompiler --help)
 endif()
+
+
+if (INSANELUAU_BUILD_ROUNDTRIP_TEST)
+    if (NOT TARGET Luau.Compiler)
+        message(FATAL_ERROR "Luau.Compiler is required for the round-trip test CLI")
+    endif()
+
+    add_executable(insaneluau_roundtrip test.cpp)
+
+target_link_libraries(insaneluau_roundtrip
+    PRIVATE
+        InsaneLuau::InsaneLuau
+        Luau.Compiler
+)
+
+set_target_properties(insaneluau_roundtrip PROPERTIES
+    OUTPUT_NAME "test"
+)
+
+if (MSVC)
+    target_compile_options(insaneluau_roundtrip PRIVATE /W4)
+else()
+    target_compile_options(insaneluau_roundtrip PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+endif()
