@@ -21,17 +21,47 @@ const std::string& constantString(const bytecode::Chunk& chunk,
     return empty;
 }
 
-std::string decodeImportPath(const bytecode::Chunk& chunk, std::uint32_t aux) {
-    const std::uint32_t len = aux >> 30;
-    std::string path;
-    for (std::uint32_t i = 0; i < len; ++i) {
-        const std::uint32_t idx = (aux >> (20 - 10 * i)) & 1023u;
-        if (idx > 0 && idx <= chunk.strings.size()) {
-            if (!path.empty()) path += '.';
-            path += chunk.strings[idx - 1];
-        }
+bool decodeImportPath(const bytecode::Prototype& proto,
+                       const bytecode::Chunk& chunk,
+                       std::int32_t importConstantIndex,
+                       std::uint32_t importId,
+                       std::string& out) {
+    out.clear();
+
+    // GETIMPORT.D selects an Import constant from the prototype constant
+    // pool. AUX packs up to three indices into that same constant pool;
+    // each selected constant must be a String.
+    if (importConstantIndex < 0 ||
+        static_cast<std::size_t>(importConstantIndex) >= proto.constants.size())
+        return false;
+
+    const auto& importConstant =
+        proto.constants[static_cast<std::size_t>(importConstantIndex)];
+    if (importConstant.tag != bytecode::ConstantTag::Import ||
+        importConstant.importId != importId)
+        return false;
+
+    const std::uint32_t count = importId >> 30;
+    if (count == 0 || count > 3)
+        return false;
+
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const std::uint32_t constantIndex =
+            (importId >> (20 - 10 * i)) & 1023u;
+        if (constantIndex >= proto.constants.size())
+            return false;
+
+        const auto& component = proto.constants[constantIndex];
+        if (component.tag != bytecode::ConstantTag::String ||
+            component.stringIndex >= chunk.strings.size())
+            return false;
+
+        if (!out.empty())
+            out.push_back('.');
+        out += chunk.strings[component.stringIndex];
     }
-    return path;
+
+    return !out.empty();
 }
 
 std::string lastComponent(const std::string& path) {
@@ -185,11 +215,22 @@ static bool buildStraightLine(FunctionContext& ctx,
         }
 
         case ir::Opcode::GetImport: {
-            const std::string path = decodeImportPath(*ctx.chunk, insn.aux);
-            if (!path.empty()) {
+            std::string path;
+            if (decodeImportPath(*ctx.proto, *ctx.chunk, insn.d,
+                                 insn.aux, path)) {
                 regs.set(insn.a, std::make_shared<ast::GlobalExpr>(path));
                 if (ctx.options && ctx.options->semanticNaming)
                     ctx.naming.suggestForRegister(insn.a, lastComponent(path));
+            } else {
+                if (ctx.diagnostics) {
+                    ctx.diagnostics->warning(
+                        "IL5010",
+                        "Unable to resolve GETIMPORT constant in function #" +
+                            std::to_string(ctx.fnIndex) + " at word " +
+                            std::to_string(insn.pc));
+                }
+                regs.set(insn.a, std::make_shared<ast::LocalExpr>(
+                    ctx.naming.suggestForRegister(insn.a, "importedValue")));
             }
             break;
         }
@@ -414,9 +455,9 @@ static bool buildStraightLine(FunctionContext& ctx,
                 }
                 auto methodCall = std::make_shared<ast::MethodCallExpr>(
                     regs.get(insn.b), method, std::move(args));
-                if (ctx.options && ctx.options->semanticNaming)
-                    ctx.naming.suggestForRegister(insn.b, method);
-
+                // NAMECALL.B is the receiver register, not the destination
+                // of the call result. Renaming it to the method name corrupts
+                // every later use of the receiver.
                 if (callInsn.c == 1) {
                     auto st = std::make_shared<ast::CallStmt>();
                     st->call = std::move(methodCall);

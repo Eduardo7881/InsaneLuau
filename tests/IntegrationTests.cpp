@@ -16,6 +16,7 @@ struct Fixture { const char* name; };
 const Fixture kFixtures[] = {
     {"simple_arith"}, {"call_table"}, {"closures"},
     {"control_flow"}, {"strings"},    {"loops"}, {"while_loop"},
+    {"roblox_services"}, {"roblox_events"},
 };
 
 #ifdef INSANELUAU_FIXTURE_DIR
@@ -109,6 +110,43 @@ void testIdenticalSerialisationAcrossRuns() {
     CHECK(r1.source.size() == r2.source.size());
     CHECK(r1.source == r2.source);
 }
+
+void testRobloxServiceImportReconstruction() {
+    auto bytes = readFixture("roblox_services");
+    if (bytes.empty()) { CHECK(false); return; }
+
+    insaneluau::Decompiler d;
+    auto r = d.decompileBytes(std::string_view(
+        reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    CHECK(r.success);
+    if (!r.success) return;
+
+    CHECK(r.source.find("ClockTime") != std::string::npos);
+    CHECK(r.source.find(".Parent") != std::string::npos);
+    CHECK(r.source.find(":Connect(") != std::string::npos);
+    CHECK(r.source.find("print(") != std::string::npos);
+    CHECK(r.source.find("tostring(") != std::string::npos);
+    CHECK(r.source.find("ClockTime.ClockTime") == std::string::npos);
+    CHECK(r.source.find("Heartbeat.Connect.Parent") == std::string::npos);
+}
+
+void testRobloxEventScriptPipeline() {
+    auto bytes = readFixture("roblox_events");
+    if (bytes.empty()) { CHECK(false); return; }
+
+    insaneluau::Decompiler d;
+    auto r = d.decompileBytes(std::string_view(
+        reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    CHECK(r.success);
+    if (!r.success) return;
+
+    CHECK(r.source.find("PlayerAdded") != std::string::npos);
+    CHECK(r.source.find("PlayerRemoving") != std::string::npos);
+    CHECK(r.source.find("Heartbeat") != std::string::npos);
+    CHECK(r.source.find("WaitForChild") != std::string::npos);
+    CHECK(r.source.find("UserId") != std::string::npos);
+    CHECK(r.source.find("pairs(") != std::string::npos);
+}
 #endif
 } // namespace
 
@@ -118,6 +156,8 @@ int main() {
     testDeterministicOutput();
     testStructuralKeywords();
     testIdenticalSerialisationAcrossRuns();
+    testRobloxServiceImportReconstruction();
+    testRobloxEventScriptPipeline();
 #endif
     if (failures) { std::cerr << failures << " failures\n"; return 1; }
     std::cout << "All integration tests passed\n";
