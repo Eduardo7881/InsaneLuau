@@ -81,15 +81,17 @@ BranchKind classifyBranch(const Instruction& insn) noexcept {
     case Opcode::Jump:
     case Opcode::JumpBack:
     case Opcode::JumpX:
-        return BranchKind::Unconditional;
-
-    // Conditional two-target jumps.
-    // FOR*PREP skips the loop when its initial state is empty/invalid;
-    // otherwise execution falls through into the first iteration.
-    case Opcode::ForNPrep:
+    // Generic FORGPREP jumps to FORGLOOP for the first iteration. The CFG
+    // builder models its source-level entry edge as a fallthrough edge.
     case Opcode::ForGPrep:
     case Opcode::ForGPrepInext:
     case Opcode::ForGPrepNext:
+        return BranchKind::Unconditional;
+
+    // Conditional two-target jumps.
+    // FORNPREP skips the loop when the initial numeric range is empty;
+    // otherwise execution falls through into the first iteration.
+    case Opcode::ForNPrep:
     case Opcode::JumpIf:
     case Opcode::JumpIfNot:
     case Opcode::JumpIfEq:
