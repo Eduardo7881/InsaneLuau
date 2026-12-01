@@ -555,8 +555,11 @@ static bool buildStraightLine(FunctionContext& ctx,
         }
 
         case ir::Opcode::GetTable: {
-            setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::IndexExpr>(
-                regs.getRead(insn.b, out), regs.getRead(insn.c, out)));
+            auto table = regs.getRead(insn.b, out);
+            auto key = regs.getRead(insn.c, out);
+            setRegisterValue(ctx, out, regs, insn, insn.a,
+                             std::make_shared<ast::IndexExpr>(
+                                 std::move(table), std::move(key)));
             break;
         }
 
@@ -729,6 +732,8 @@ static bool buildStraightLine(FunctionContext& ctx,
                 if (insn.aux < proto.constants.size())
                     method = constantString(*ctx.chunk, proto.constants[insn.aux]);
 
+                // A method receiver is evaluated before its explicit arguments.
+                auto receiver = regs.getRead(insn.b, out);
                 std::vector<ast::ExprPtr> args;
                 if (callInsn.b != 0) {
                     // B counts the function, implicit self, and explicit args.
@@ -741,7 +746,7 @@ static bool buildStraightLine(FunctionContext& ctx,
                     regs.clearOpenResult();
                 }
                 auto methodCall = std::make_shared<ast::MethodCallExpr>(
-                    regs.getRead(insn.b, out), method, std::move(args), callInsn.c == 0);
+                    std::move(receiver), method, std::move(args), callInsn.c == 0);
                 // NAMECALL.B is the receiver register, not the destination
                 // of the call result. Renaming it to the method name corrupts
                 // every later use of the receiver.
@@ -768,6 +773,8 @@ static bool buildStraightLine(FunctionContext& ctx,
         }
 
         case ir::Opcode::Call: {
+            // Evaluate/materialize the callee before its argument list.
+            auto callee = regs.getRead(insn.a, out);
             std::vector<ast::ExprPtr> args;
             if (insn.b != 0) {
                 for (std::uint32_t a = 0; a + 1 < insn.b; ++a)
@@ -779,7 +786,7 @@ static bool buildStraightLine(FunctionContext& ctx,
             }
             const bool multret = (insn.c == 0);
             auto call = std::make_shared<ast::CallExpr>(
-                regs.getRead(insn.a, out), std::move(args), multret);
+                std::move(callee), std::move(args), multret);
             if (insn.c == 1) {
                 auto st = std::make_shared<ast::CallStmt>();
                 st->call = std::move(call);
