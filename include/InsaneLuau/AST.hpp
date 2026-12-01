@@ -87,6 +87,10 @@ struct UnaryExpr : Expr {
 struct TableExpr : Expr {
     struct Field { ExprPtr key; ExprPtr value; bool arrayLike = false; };
     std::vector<Field> fields;
+    // False after the table value is read, aliased, or passed elsewhere.
+    // Mutations after that point must remain explicit statements to preserve
+    // evaluation order and observable side effects.
+    bool foldable = true;
     TableExpr() : Expr(ExprKind::Table) {}
 };
 
