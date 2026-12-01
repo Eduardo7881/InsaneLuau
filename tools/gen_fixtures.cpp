@@ -27,8 +27,8 @@ int main(int argc, char** argv) {
                              std::istreambuf_iterator<char>());
 
     Luau::CompileOptions opts;
-    opts.optimizationLevel = 1;   // matches what most toolchains emit
-    opts.debugLevel        = 1;   // emit line info (needed for debug tests)
+    opts.optimizationLevel = 1;   // baseline optimization without inlining
+    opts.debugLevel        = 2;   // include local and upvalue names
     opts.typeInfoLevel     = 0;
 
     const std::string bytecode = Luau::compile(source, opts);
