@@ -155,6 +155,56 @@ void testNestedLoop() {
              outer.blocks.end());
 }
 
+void testNumericForPrepHasBodyAndExitEdges() {
+    auto fn = makeFunction({
+        I(Opcode::ForNPrep, 0, 1, 0, 0, 0, 2), // exit -> pc3, body falls through to pc1
+        I(Opcode::Move,     1, 1),
+        I(Opcode::ForNLoop, 2, 1, 0, 0, 0, -2), // repeat body at pc1
+        I(Opcode::Return,   3, 1),
+    });
+
+    insaneluau::Diagnostics diag;
+    insaneluau::ir::ControlFlowAnalysis cfa;
+    IL_CHECK(insaneluau::ir::analyzeControlFlow(fn, cfa, diag));
+
+    const auto* prep = cfa.cfg.blockAtWord(0);
+    const auto* body = cfa.cfg.blockAtWord(1);
+    const auto* exit = cfa.cfg.blockAtWord(3);
+    IL_CHECK(prep != nullptr && body != nullptr && exit != nullptr);
+    IL_CHECK(prep->successors.size() == 2);
+    IL_CHECK(std::find(prep->successors.begin(), prep->successors.end(), body->id) !=
+             prep->successors.end());
+    IL_CHECK(std::find(prep->successors.begin(), prep->successors.end(), exit->id) !=
+             prep->successors.end());
+    IL_CHECK(cfa.cfg.reducible);
+    IL_CHECK(cfa.loops.size() == 1);
+    IL_CHECK(cfa.loops[0].header == body->id);
+}
+
+void testGenericForPrepVariantsHaveBodyAndExitEdges() {
+    for (const auto prepOpcode : {Opcode::ForGPrep, Opcode::ForGPrepInext,
+                                  Opcode::ForGPrepNext}) {
+        auto fn = makeFunction({
+            I(prepOpcode, 0, 1, 0, 0, 0, 2),
+            I(Opcode::Move, 1, 1),
+            I(Opcode::ForGLoop, 2, 2, 0, 0, 0, -2),
+            I(Opcode::Return, 4, 1),
+        });
+
+        insaneluau::Diagnostics diag;
+        insaneluau::ir::ControlFlowAnalysis cfa;
+        IL_CHECK(insaneluau::ir::analyzeControlFlow(fn, cfa, diag));
+        const auto* prep = cfa.cfg.blockAtWord(0);
+        const auto* body = cfa.cfg.blockAtWord(1);
+        const auto* exit = cfa.cfg.blockAtWord(4);
+        IL_CHECK(prep != nullptr && body != nullptr && exit != nullptr);
+        IL_CHECK(prep->successors.size() == 2);
+        IL_CHECK(cfa.cfg.reducible);
+        IL_CHECK(cfa.loops.size() == 1);
+        IL_CHECK(cfa.loops[0].header == body->id);
+    }
+}
+
 void testIrreducible() {
     // pc0: JUMPIF D=2 -> pc3 (B2)
     // pc1: MOVE            (B1)
@@ -337,6 +387,8 @@ int main() {
     testDiamond();
     testSimpleLoop();
     testNestedLoop();
+    testNumericForPrepHasBodyAndExitEdges();
+    testGenericForPrepVariantsHaveBodyAndExitEdges();
     testIrreducible();
     testFastCallDiamond();
     testFastCallWithAuxUsesInstructionSizeForSlowPath();
