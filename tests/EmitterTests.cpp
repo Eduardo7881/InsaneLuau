@@ -84,6 +84,46 @@ void testMethodCall() {
     CHECK(out.find("player:GetService(\"Players\")") != std::string::npos);
 }
 
+void testShortestFloatFormatting() {
+    auto call = std::make_shared<insaneluau::ast::CallStmt>();
+    call->call = std::make_shared<insaneluau::ast::CallExpr>(
+        std::make_shared<insaneluau::ast::GlobalExpr>("print"),
+        std::vector<insaneluau::ast::ExprPtr>{
+            std::make_shared<insaneluau::ast::NumberExpr>(3.14)});
+    const std::string out = insaneluau::output::emitLuau({call});
+    CHECK(out.find("print(3.14)") != std::string::npos);
+    CHECK(out.find("3.1400000000000001") == std::string::npos);
+}
+
+void testNestedFunctionExpressionFormatting() {
+    auto inner = std::make_shared<insaneluau::ast::FunctionExpr>();
+    inner->params.push_back("dt");
+
+    auto print = std::make_shared<insaneluau::ast::CallStmt>();
+    print->call = std::make_shared<insaneluau::ast::CallExpr>(
+        std::make_shared<insaneluau::ast::GlobalExpr>("print"),
+        std::vector<insaneluau::ast::ExprPtr>{
+            std::make_shared<insaneluau::ast::LocalExpr>("dt")});
+    inner->body.push_back(print);
+
+    auto localCallback = std::make_shared<insaneluau::ast::LocalAssignStmt>();
+    localCallback->names.push_back("callback");
+    localCallback->values.push_back(inner);
+
+    auto outer = std::make_shared<insaneluau::ast::FunctionExpr>();
+    outer->body.push_back(localCallback);
+
+    auto declaration = std::make_shared<insaneluau::ast::FunctionDeclStmt>();
+    declaration->name = "outer";
+    declaration->fn = outer;
+
+    const std::string out = insaneluau::output::emitLuau({declaration});
+    CHECK(out.find("local function outer()") != std::string::npos);
+    CHECK(out.find("    local callback = function(dt)") != std::string::npos);
+    CHECK(out.find("        print(dt)") != std::string::npos);
+    CHECK(out.find("    end\nend") != std::string::npos);
+}
+
 void testNamingSanitize() {
     using namespace insaneluau::naming;
     CHECK(isValidIdentifier("hello"));
@@ -103,6 +143,8 @@ int main() {
     testNumericForStepOmitted();
     testPrecedence();
     testMethodCall();
+    testShortestFloatFormatting();
+    testNestedFunctionExpressionFormatting();
     testNamingSanitize();
     if (failures) { std::cerr << failures << " failures\n"; return 1; }
     std::cout << "All emitter tests passed\n";
