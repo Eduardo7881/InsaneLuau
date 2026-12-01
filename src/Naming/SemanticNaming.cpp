@@ -90,11 +90,17 @@ void NamingContext::loadDebugNames(const bytecode::Prototype& proto,
     for (const auto& lv : proto.debug.locals) {
         if (lv.nameIndex >= chunk.strings.size()) continue;
         const std::string& n = chunk.strings[lv.nameIndex];
-        if (!isValidIdentifier(n) || regToName_.count(lv.reg)) continue;
+        if (!isValidIdentifier(n)) continue;
+
         std::string assigned = n;
         if (usedNames_.count(assigned)) assigned = uniquify(assigned);
         else usedNames_.insert(assigned);
-        regToName_[lv.reg] = std::move(assigned);
+
+        const std::uint64_t key =
+            (static_cast<std::uint64_t>(lv.reg) << 32) | lv.startpc;
+        localLifetimeNames_[key] = assigned;
+        if (!regToName_.count(lv.reg))
+            regToName_[lv.reg] = assigned;
     }
 
     for (std::size_t i = 0; i < proto.debug.upvalues.size(); ++i) {
@@ -187,6 +193,15 @@ const std::string& NamingContext::registerName(std::uint32_t reg) const {
     static const std::string empty;
     auto it = regToName_.find(reg);
     return it == regToName_.end() ? empty : it->second;
+}
+
+const std::string& NamingContext::debugLocalName(std::uint32_t reg,
+                                                 std::uint32_t startpc) const {
+    static const std::string empty;
+    const std::uint64_t key =
+        (static_cast<std::uint64_t>(reg) << 32) | startpc;
+    auto it = localLifetimeNames_.find(key);
+    return it == localLifetimeNames_.end() ? empty : it->second;
 }
 
 } // namespace naming
