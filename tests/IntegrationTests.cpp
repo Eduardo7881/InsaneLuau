@@ -11,6 +11,14 @@ namespace {
 int failures = 0;
 #define CHECK(c) do { if (!(c)) { std::cerr << "FAIL " << __LINE__ << " : " #c "\n"; ++failures; } } while (0)
 
+void dumpSourceIfMissing(const char* fixture, const std::string& source,
+                         const char* expected) {
+    if (source.find(expected) != std::string::npos)
+        return;
+    std::cerr << "SOURCE DIAGNOSTIC [" << fixture << "] missing '" << expected
+              << "':\n" << source << "\n";
+}
+
 struct Fixture { const char* name; };
 
 const Fixture kFixtures[] = {
@@ -132,6 +140,7 @@ void testRobloxServiceImportReconstruction() {
     CHECK(r.source.find("local RS = game.ReplicatedStorage") != std::string::npos);
     CHECK(r.source.find("local Lighting = game.Lighting") != std::string::npos);
     CHECK(r.source.find("RunService.Heartbeat:Connect(function(dt)") != std::string::npos);
+    dumpSourceIfMissing("roblox_services", r.source, "print(tostring(dt))");
     CHECK(r.source.find("print(tostring(dt))") != std::string::npos);
     CHECK(r.source.find(":Connect(value)") == std::string::npos);
 }
@@ -151,6 +160,7 @@ void testRobloxEventScriptPipeline() {
     CHECK(r.source.find("Heartbeat") != std::string::npos);
     CHECK(r.source.find("WaitForChild") != std::string::npos);
     CHECK(r.source.find("UserId") != std::string::npos);
+    dumpSourceIfMissing("roblox_events", r.source, "pairs(");
     CHECK(r.source.find("pairs(") != std::string::npos);
     CHECK(r.source.find("local Players = game:GetService(\"Players\")") != std::string::npos);
     CHECK(r.source.find(":Connect(function(") != std::string::npos);
