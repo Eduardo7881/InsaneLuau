@@ -161,9 +161,24 @@ bool buildControlFlowGraph(const Function& fn, ControlFlowGraph& out,
             break;
         }
         case BranchKind::Unconditional: {
-            const auto t = getJumpTarget(last);
-            if (t >= 0 && t < static_cast<std::int64_t>(out.codeWordCount))
-                addEdge(b.id, out.blockOfWord[static_cast<std::size_t>(t)]);
+            const bool genericForPrep =
+                last.opcode == Opcode::ForGPrep ||
+                last.opcode == Opcode::ForGPrepInext ||
+                last.opcode == Opcode::ForGPrepNext;
+            if (genericForPrep) {
+                // FORGPREP transfers to the FORGLOOP tail in VM bytecode.
+                // For source-level analysis, model the preheader as entering
+                // the loop body; FORGLOOP remains the loop's conditional latch.
+                const std::int64_t bodyPc =
+                    static_cast<std::int64_t>(last.pc) + last.size;
+                if (bodyPc >= 0 &&
+                    bodyPc < static_cast<std::int64_t>(out.codeWordCount))
+                    addEdge(b.id, out.blockOfWord[static_cast<std::size_t>(bodyPc)]);
+            } else {
+                const auto t = getJumpTarget(last);
+                if (t >= 0 && t < static_cast<std::int64_t>(out.codeWordCount))
+                    addEdge(b.id, out.blockOfWord[static_cast<std::size_t>(t)]);
+            }
             break;
         }
         case BranchKind::Conditional: {
