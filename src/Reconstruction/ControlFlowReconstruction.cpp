@@ -519,6 +519,7 @@ bool reconstructModule(const ir::Module& module,
         ctx.options   = &options;
         ctx.diagnostics = &diagnostics;
         ctx.fnIndex   = static_cast<std::uint32_t>(idx);
+        ctx.moduleFunctions = &outFunctions;
 
         if (options.preserveDebugNames)
             ctx.naming.loadDebugNames(proto, chunk);
