@@ -86,14 +86,27 @@ public:
         return exprs_[reg];
     }
 
-    // Reading a table literal means its current contents may be observed or
-    // the value may escape through an alias/call/return. Do not fold later
-    // writes into the constructor after that point.
-    ast::ExprPtr getRead(std::uint32_t reg) {
+    // Reading a table literal means its identity or current contents may
+    // become observable. Materialize it exactly once so later mutations stay
+    // in their original position instead of being folded into the constructor.
+    ast::ExprPtr getRead(std::uint32_t reg, ast::Block& out) {
         auto value = get(reg);
-        if (value && value->kind == ast::ExprKind::Table)
-            std::static_pointer_cast<ast::TableExpr>(value)->foldable = false;
-        return value;
+        if (!value || value->kind != ast::ExprKind::Table)
+            return value;
+
+        const std::string name = naming_.suggestForRegister(reg, "table");
+        auto declaration = std::make_shared<ast::LocalAssignStmt>();
+        declaration->names.push_back(name);
+        declaration->values.push_back(value);
+        out.push_back(declaration);
+
+        auto reference = std::make_shared<ast::LocalExpr>(name);
+        for (auto& expression : exprs_) {
+            if (expression == value)
+                expression = reference;
+        }
+        std::static_pointer_cast<ast::TableExpr>(value)->foldable = false;
+        return reference;
     }
 
     void set(std::uint32_t reg, ast::ExprPtr e) {
@@ -131,7 +144,7 @@ private:
 // open-result producer. The multret expression itself is emitted as the final
 // argument, where Luau expands its complete return-value list.
 static std::vector<ast::ExprPtr> collectOpenArguments(
-    RegisterState& regs, std::uint32_t first) {
+    RegisterState& regs, ast::Block& out, std::uint32_t first) {
     std::vector<ast::ExprPtr> args;
     if (!regs.hasOpenResult() || regs.openResultReg() < first)
         return args;
@@ -139,7 +152,7 @@ static std::vector<ast::ExprPtr> collectOpenArguments(
     const std::uint32_t last = regs.openResultReg();
     args.reserve(static_cast<std::size_t>(last - first) + 1);
     for (std::uint32_t reg = first; reg <= last; ++reg)
-        args.push_back(regs.getRead(reg));
+        args.push_back(regs.getRead(reg, out));
     return args;
 }
 
@@ -436,7 +449,7 @@ static bool buildStraightLine(FunctionContext& ctx,
         }
 
         case ir::Opcode::Move:
-            setRegisterValue(ctx, out, regs, insn, insn.a, regs.getRead(insn.b));
+            setRegisterValue(ctx, out, regs, insn, insn.a, regs.getRead(insn.b, out));
             break;
 
         case ir::Opcode::GetUpval:
@@ -448,7 +461,7 @@ static bool buildStraightLine(FunctionContext& ctx,
             auto st = std::make_shared<ast::AssignStmt>();
             st->targets.push_back(std::make_shared<ast::UpvalueExpr>(
                 ctx.naming.suggestForUpvalue(insn.b)));
-            st->values.push_back(regs.getRead(insn.a));
+            st->values.push_back(regs.getRead(insn.a, out));
             out.push_back(st);
             break;
         }
@@ -474,7 +487,7 @@ static bool buildStraightLine(FunctionContext& ctx,
                 auto st = std::make_shared<ast::AssignStmt>();
                 st->targets.push_back(std::make_shared<ast::GlobalExpr>(
                     constantString(*ctx.chunk, c)));
-                st->values.push_back(regs.getRead(insn.a));
+                st->values.push_back(regs.getRead(insn.a, out));
                 out.push_back(st);
             }
             break;
@@ -507,7 +520,7 @@ static bool buildStraightLine(FunctionContext& ctx,
             if (k < proto.constants.size()) {
                 const auto& c = proto.constants[k];
                 const std::string key = constantString(*ctx.chunk, c);
-                auto table = regs.getRead(insn.b);
+                auto table = regs.getRead(insn.b, out);
                 auto kexpr = std::make_shared<ast::StringExpr>(key);
                 setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::IndexExpr>(
                     std::move(table), std::move(kexpr)));
@@ -525,7 +538,7 @@ static bool buildStraightLine(FunctionContext& ctx,
                 // SETTABLEKS encodes the source value in A and the table in B.
                 auto table = regs.get(insn.b);
                 auto key = std::make_shared<ast::StringExpr>(constantString(*ctx.chunk, c));
-                auto value = regs.getRead(insn.a);
+                auto value = regs.getRead(insn.a, out);
                 if (table && table->kind == ast::ExprKind::Table &&
                     std::static_pointer_cast<ast::TableExpr>(table)->foldable) {
                     auto literal = std::static_pointer_cast<ast::TableExpr>(table);
@@ -543,15 +556,15 @@ static bool buildStraightLine(FunctionContext& ctx,
 
         case ir::Opcode::GetTable: {
             setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::IndexExpr>(
-                regs.getRead(insn.b), regs.getRead(insn.c)));
+                regs.getRead(insn.b, out), regs.getRead(insn.c, out)));
             break;
         }
 
         case ir::Opcode::SetTable: {
             // SETTABLE A B C: R[B][R[C]] = R[A].
             auto table = regs.get(insn.b);
-            auto value = regs.getRead(insn.a);
-            auto key = regs.getRead(insn.c);
+            auto value = regs.getRead(insn.a, out);
+            auto key = regs.getRead(insn.c, out);
             if (table && table->kind == ast::ExprKind::Table &&
                     std::static_pointer_cast<ast::TableExpr>(table)->foldable) {
                 auto literal = std::static_pointer_cast<ast::TableExpr>(table);
@@ -569,13 +582,13 @@ static bool buildStraightLine(FunctionContext& ctx,
         case ir::Opcode::GetTableN:
             // Luau's numeric table opcodes store an index-minus-one in C.
             setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::IndexExpr>(
-                regs.getRead(insn.b), std::make_shared<ast::NumberExpr>(insn.c + 1)));
+                regs.getRead(insn.b, out), std::make_shared<ast::NumberExpr>(insn.c + 1)));
             break;
 
         case ir::Opcode::SetTableN: {
             // SETTABLEN A B C: R[B][C + 1] = R[A].
             auto table = regs.get(insn.b);
-            auto value = regs.getRead(insn.a);
+            auto value = regs.getRead(insn.a, out);
             auto key = std::make_shared<ast::NumberExpr>(insn.c + 1);
             if (table && table->kind == ast::ExprKind::Table &&
                     std::static_pointer_cast<ast::TableExpr>(table)->foldable) {
@@ -611,7 +624,7 @@ static bool buildStraightLine(FunctionContext& ctx,
             if (insn.opcode == ir::Opcode::Pow)  op = ast::BinOp::Pow;
             if (insn.opcode == ir::Opcode::IDiv) op = ast::BinOp::IDiv;
             setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::BinaryExpr>(
-                op, regs.getRead(insn.b), regs.getRead(insn.c)));
+                op, regs.getRead(insn.b, out), regs.getRead(insn.c, out)));
             break;
         }
 
@@ -653,7 +666,7 @@ static bool buildStraightLine(FunctionContext& ctx,
             case ir::Opcode::IDivK: op = ast::BinOp::IDiv; break;
             default: break;
             }
-            setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::BinaryExpr>(op, regs.getRead(insn.b), rhs));
+            setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::BinaryExpr>(op, regs.getRead(insn.b, out), rhs));
             break;
         }
 
@@ -661,7 +674,7 @@ static bool buildStraightLine(FunctionContext& ctx,
         case ir::Opcode::Or:
             setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::BinaryExpr>(
                 insn.opcode == ir::Opcode::And ? ast::BinOp::And : ast::BinOp::Or,
-                regs.getRead(insn.b), regs.getRead(insn.c)));
+                regs.getRead(insn.b, out), regs.getRead(insn.c, out)));
             break;
 
         case ir::Opcode::SubRk:
@@ -679,16 +692,16 @@ static bool buildStraightLine(FunctionContext& ctx,
             }
             if (lhs) {
                 const auto op = insn.opcode == ir::Opcode::SubRk ? ast::BinOp::Sub : ast::BinOp::Div;
-                setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::BinaryExpr>(op, lhs, regs.getRead(insn.c)));
+                setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::BinaryExpr>(op, lhs, regs.getRead(insn.c, out)));
             }
             break;
         }
 
         case ir::Opcode::Concat: {
-            ast::ExprPtr value = regs.getRead(insn.b);
+            ast::ExprPtr value = regs.getRead(insn.b, out);
             for (std::uint32_t r = static_cast<std::uint32_t>(insn.b) + 1; r <= insn.c; ++r) {
                 value = std::make_shared<ast::BinaryExpr>(
-                    ast::BinOp::Concat, std::move(value), regs.getRead(r));
+                    ast::BinOp::Concat, std::move(value), regs.getRead(r, out));
             }
             setRegisterValue(ctx, out, regs, insn, insn.a, std::move(value));
             break;
@@ -696,15 +709,15 @@ static bool buildStraightLine(FunctionContext& ctx,
 
         case ir::Opcode::Not:
             setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::UnaryExpr>(
-                ast::UnOp::Not, regs.getRead(insn.b)));
+                ast::UnOp::Not, regs.getRead(insn.b, out)));
             break;
         case ir::Opcode::Minus:
             setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::UnaryExpr>(
-                ast::UnOp::Neg, regs.getRead(insn.b)));
+                ast::UnOp::Neg, regs.getRead(insn.b, out)));
             break;
         case ir::Opcode::Length:
             setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::UnaryExpr>(
-                ast::UnOp::Len, regs.getRead(insn.b)));
+                ast::UnOp::Len, regs.getRead(insn.b, out)));
             break;
 
         case ir::Opcode::NameCall: {
@@ -720,7 +733,7 @@ static bool buildStraightLine(FunctionContext& ctx,
                 if (callInsn.b != 0) {
                     // B counts the function, implicit self, and explicit args.
                     for (std::uint32_t a = 0; a + 2 < callInsn.b; ++a)
-                        args.push_back(regs.getRead(static_cast<std::uint32_t>(insn.a) + 2 + a));
+                        args.push_back(regs.getRead(static_cast<std::uint32_t>(insn.a) + 2 + a, out));
                 } else {
                     // Open argument list: the final argument may be a multret call.
                     args = collectOpenArguments(
@@ -728,7 +741,7 @@ static bool buildStraightLine(FunctionContext& ctx,
                     regs.clearOpenResult();
                 }
                 auto methodCall = std::make_shared<ast::MethodCallExpr>(
-                    regs.getRead(insn.b), method, std::move(args), callInsn.c == 0);
+                    regs.getRead(insn.b, out), method, std::move(args), callInsn.c == 0);
                 // NAMECALL.B is the receiver register, not the destination
                 // of the call result. Renaming it to the method name corrupts
                 // every later use of the receiver.
@@ -758,7 +771,7 @@ static bool buildStraightLine(FunctionContext& ctx,
             std::vector<ast::ExprPtr> args;
             if (insn.b != 0) {
                 for (std::uint32_t a = 0; a + 1 < insn.b; ++a)
-                    args.push_back(regs.getRead(static_cast<std::uint32_t>(insn.a) + 1 + a));
+                    args.push_back(regs.getRead(static_cast<std::uint32_t>(insn.a) + 1 + a, out));
             } else {
                 args = collectOpenArguments(
                     regs, static_cast<std::uint32_t>(insn.a) + 1);
@@ -766,7 +779,7 @@ static bool buildStraightLine(FunctionContext& ctx,
             }
             const bool multret = (insn.c == 0);
             auto call = std::make_shared<ast::CallExpr>(
-                regs.getRead(insn.a), std::move(args), multret);
+                regs.getRead(insn.a, out), std::move(args), multret);
             if (insn.c == 1) {
                 auto st = std::make_shared<ast::CallStmt>();
                 st->call = std::move(call);
@@ -794,9 +807,9 @@ static bool buildStraightLine(FunctionContext& ctx,
             auto st = std::make_shared<ast::ReturnStmt>();
             if (insn.b != 0) {
                 for (std::uint32_t a = 0; a + 1 < insn.b; ++a)
-                    st->values.push_back(regs.getRead(static_cast<std::uint32_t>(insn.a) + a));
+                    st->values.push_back(regs.getRead(static_cast<std::uint32_t>(insn.a) + a, out));
             } else {
-                st->values = collectOpenArguments(regs, insn.a);
+                st->values = collectOpenArguments(regs, out, insn.a);
                 regs.clearOpenResult();
             }
             out.push_back(st);
@@ -849,7 +862,7 @@ static bool buildStraightLine(FunctionContext& ctx,
                         [](const ast::TableExpr::Field& field) { return field.arrayLike; }));
                     literal->fields.push_back({
                         std::make_shared<ast::NumberExpr>(numericIndex),
-                        regs.getRead(sourceReg), numericIndex == arrayCount + 1});
+                        regs.getRead(sourceReg, out), numericIndex == arrayCount + 1});
                 }
             }
             // C == 0 denotes an open-ended/multi-return range. Its exact
