@@ -26,9 +26,9 @@ std::string decodeImportPath(const bytecode::Chunk& chunk, std::uint32_t aux) {
     std::string path;
     for (std::uint32_t i = 0; i < len; ++i) {
         const std::uint32_t idx = (aux >> (20 - 10 * i)) & 1023u;
-        if (idx < chunk.strings.size()) {
+        if (idx > 0 && idx <= chunk.strings.size()) {
             if (!path.empty()) path += '.';
-            path += chunk.strings[idx];
+            path += chunk.strings[idx - 1];
         }
     }
     return path;
