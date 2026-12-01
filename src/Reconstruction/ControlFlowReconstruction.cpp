@@ -53,6 +53,18 @@ struct Structurer {
         return nullptr;
     }
 
+    const ir::NaturalLoop* loopForTail(std::uint32_t blockId) const {
+        for (const auto& loop : loops) {
+            if (std::find(loop.latches.begin(), loop.latches.end(), blockId) ==
+                loop.latches.end())
+                continue;
+            if (loopInstruction(loop, ir::Opcode::ForNLoop) ||
+                loopInstruction(loop, ir::Opcode::ForGLoop))
+                return &loop;
+        }
+        return nullptr;
+    }
+
     const ir::Instruction* lastInsn(std::uint32_t blockId) const {
         if (blockId == kNoBlock || blockId >= cfg.blocks.size()) return nullptr;
         const auto& b = cfg.blocks[blockId];
@@ -443,12 +455,15 @@ struct Structurer {
         while (cur != stop && cur != kNoBlock && cur < cfg.blocks.size()) {
             if (!visited.insert(cur).second) break;
 
-            if (const auto* loop = loopForHeader(cur)) {
-                auto body = structureLoop(*loop);
+            const ir::NaturalLoop* activeLoop = loopForHeader(cur);
+            if (!activeLoop)
+                activeLoop = loopForTail(cur);
+            if (activeLoop) {
+                auto body = structureLoop(*activeLoop);
                 for (auto& s : body) out.push_back(s);
                 // Advance past the loop. The exit is the loop's single exit
                 // block (the common case in luau-compile output).
-                if (!loop->exits.empty()) cur = loop->exits.front();
+                if (!activeLoop->exits.empty()) cur = activeLoop->exits.front();
                 else break;
                 continue;
             }
