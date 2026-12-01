@@ -25,6 +25,7 @@ const Fixture kFixtures[] = {
     {"simple_arith"}, {"call_table"}, {"closures"},
     {"control_flow"}, {"strings"},    {"loops"}, {"while_loop"},
     {"roblox_services"}, {"roblox_events"}, {"multireturns"},
+    {"table_escape"},
 };
 
 #ifdef INSANELUAU_FIXTURE_DIR
@@ -145,6 +146,26 @@ void testRobloxServiceImportReconstruction() {
     CHECK(r.source.find(":Connect(value)") == std::string::npos);
 }
 
+void testTableMutationOrderAfterAliasRead() {
+    auto bytes = readFixture("table_escape");
+    if (bytes.empty()) { CHECK(false); return; }
+
+    insaneluau::Decompiler d;
+    auto r = d.decompileBytes(std::string_view(
+        reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    CHECK(r.success);
+    if (!r.success) return;
+
+    const auto read = r.source.find("print(alias.value)");
+    const auto write = r.source.find("t.value = 1");
+    const auto result = r.source.find("return alias.value");
+    CHECK(read != std::string::npos);
+    CHECK(write != std::string::npos);
+    CHECK(result != std::string::npos);
+    CHECK(read < write);
+    CHECK(write < result);
+}
+
 void testRobloxEventScriptPipeline() {
     auto bytes = readFixture("roblox_events");
     if (bytes.empty()) { CHECK(false); return; }
@@ -175,6 +196,7 @@ int main() {
     testStructuralKeywords();
     testIdenticalSerialisationAcrossRuns();
     testRobloxServiceImportReconstruction();
+    testTableMutationOrderAfterAliasRead();
     testRobloxEventScriptPipeline();
 #endif
     if (failures) { std::cerr << failures << " failures\n"; return 1; }
