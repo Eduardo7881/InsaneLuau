@@ -1,5 +1,6 @@
 #include "InsaneLuau/Bytecode.hpp"
 
+#include <array>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -179,6 +180,12 @@ bool parsePrototype(Reader& r, const Chunk& chunk, const Options& options,
     if (!r.readU8(p->numParams))    return false;
     if (!r.readU8(p->numUpvalues))  return false;
     if (!r.readU8(p->isVararg))     return false;
+    if (p->numParams > p->maxStackSize || p->isVararg > 1) {
+        diag.error("IL2052",
+            "Invalid function header in prototype " + std::to_string(index) +
+            " (parameter count or vararg flag)");
+        return false;
+    }
 
     const auto& version = chunk.version;
 
@@ -209,6 +216,11 @@ bool parsePrototype(Reader& r, const Chunk& chunk, const Options& options,
             " exceeds limit " + std::to_string(options.maxInstructionsPerProto));
         return false;
     }
+    if (codeSize > r.remaining() / sizeof(std::uint32_t)) {
+        diag.error("IL2045",
+            "Declared code section cannot fit in the remaining bytecode data");
+        return false;
+    }
     p->code.resize(codeSize);
     for (std::uint32_t i = 0; i < codeSize; ++i) {
         if (!r.readU32(p->code[i])) return false;
@@ -228,6 +240,11 @@ bool parsePrototype(Reader& r, const Chunk& chunk, const Options& options,
         diag.error("IL2038",
             "Total constant count exceeds configured limit " +
             std::to_string(options.maxTotalConstants));
+        return false;
+    }
+    if (constSize > r.remaining()) {
+        diag.error("IL2045",
+            "Declared constant records cannot fit in the remaining bytecode data");
         return false;
     }
     totalConstants += constSize;
@@ -270,9 +287,21 @@ bool parsePrototype(Reader& r, const Chunk& chunk, const Options& options,
                     " exceeds constant pool size " + std::to_string(constSize));
                 return false;
             }
+            if (keyCount > r.remaining()) {
+                diag.error("IL2045",
+                    "Declared table-template keys cannot fit in the remaining bytecode data");
+                return false;
+            }
             c.tableKeys.resize(keyCount);
             for (std::uint32_t j = 0; j < keyCount; ++j) {
                 if (!r.readVarInt(c.tableKeys[j])) return false;
+                if (c.tableKeys[j] >= constSize) {
+                    diag.error("IL2051",
+                        "Table-template key constant index " +
+                        std::to_string(c.tableKeys[j]) +
+                        " is out of bounds in prototype " + std::to_string(index));
+                    return false;
+                }
             }
             break;
         }
@@ -303,6 +332,11 @@ bool parsePrototype(Reader& r, const Chunk& chunk, const Options& options,
         return false;
     }
     totalChildIndices += childCount;
+    if (childCount > r.remaining()) {
+        diag.error("IL2045",
+            "Declared child-prototype references cannot fit in the remaining bytecode data");
+        return false;
+    }
     p->childIndices.resize(childCount);
     for (std::uint32_t i = 0; i < childCount; ++i) {
         if (!r.readVarInt(p->childIndices[i])) return false;
@@ -464,6 +498,11 @@ bool readChunk(const std::uint8_t* data, std::size_t size,
             std::to_string(options.maxStringCount));
         return false;
     }
+    if (stringCount > r.remaining()) {
+        diagnostics.error("IL2045",
+            "Declared string table cannot fit in the remaining bytecode data");
+        return false;
+    }
     out.strings.reserve(stringCount);
     for (std::uint32_t i = 0; i < stringCount; ++i) {
         std::string s;
@@ -473,10 +512,17 @@ bool readChunk(const std::uint8_t* data, std::size_t size,
 
     // Userdata remapping (tv3 only): repeated (uint8 index, string ref) until 0.
     if (out.version.types == 3) {
+        std::array<bool, 256> seenRemaps{};
         while (true) {
             std::uint8_t index = 0;
             if (!r.readU8(index)) return false;
             if (index == 0) break;
+            if (seenRemaps[index]) {
+                diagnostics.error("IL2053",
+                    "Duplicate userdata remap index " + std::to_string(index));
+                return false;
+            }
+            seenRemaps[index] = true;
             std::uint32_t nameIndex = 0;
             if (!r.readStringRef(out, nameIndex)) return false;
             out.userdataRemaps.push_back(UserdataRemap{index, nameIndex});
@@ -494,6 +540,11 @@ bool readChunk(const std::uint8_t* data, std::size_t size,
         diagnostics.fatal("IL2009",
             "Prototype count " + std::to_string(protoCount) +
             " exceeds limit " + std::to_string(options.maxPrototypes));
+        return false;
+    }
+    if (protoCount > r.remaining() / 4) {
+        diagnostics.error("IL2045",
+            "Declared prototype table cannot fit in the remaining bytecode data");
         return false;
     }
     out.prototypes.reserve(protoCount);
