@@ -196,6 +196,57 @@ void testDebugLocalsMayOutnumberCodeWords() {
         bytes.data(), bytes.size(), {}, diagnostics, chunk));
 }
 
+void testDeclaredStringTableMustFitBeforeReserve() {
+    const Bytes bytes{0x03, 0x01}; // v3, one string entry, but no entry bytes.
+    IL_CHECK(firstCode(bytes) == "IL2045");
+}
+
+void testDeclaredPrototypeTableMustFitBeforeReserve() {
+    const Bytes bytes{0x03, 0x00, 0x01}; // v3, no strings, one missing prototype.
+    IL_CHECK(firstCode(bytes) == "IL2045");
+}
+
+void testDeclaredCodeMustFitBeforeReserve() {
+    const Bytes bytes{
+        0x03, 0x00, 0x01, // v3, no strings, one prototype
+        0x01, 0x00, 0x00, 0x00, // max stack, params, upvalues, vararg
+        0x01 // one code word declared, no code bytes
+    };
+    IL_CHECK(firstCode(bytes) == "IL2045");
+}
+
+void testDeclaredConstantsMustFitBeforeReserve() {
+    const Bytes bytes{
+        0x03, 0x00, 0x01, // v3, no strings, one prototype
+        0x01, 0x00, 0x00, 0x00, // max stack, params, upvalues, vararg
+        0x00, // zero code words
+        0x01 // one constant declared, no constant record
+    };
+    IL_CHECK(firstCode(bytes) == "IL2045");
+}
+
+void testTableTemplateConstantIndicesAreValidated() {
+    const Bytes bytes{
+        0x03, 0x00, 0x01, // v3, no strings, one prototype
+        0x01, 0x00, 0x00, 0x00, // max stack, params, upvalues, vararg
+        0x00, // zero code words
+        0x01, // one constant
+        0x05, // TABLE constant tag
+        0x01, // one key index
+        0x01  // invalid: only constant index 0 exists
+    };
+    IL_CHECK(firstCode(bytes) == "IL2051");
+}
+
+void testDuplicateUserdataRemapsAreRejected() {
+    const Bytes bytes{
+        0x06, 0x03, 0x00, // v6/tv3, empty string table
+        0x01, 0x00, // userdata remap index 1 with absent optional name
+        0x01, 0x00, // duplicate remap index
+        0x00 // remap terminator
+    };
+    IL_CHECK(firstCode(bytes) == "IL2053");
+}
 void testDecompilerSurfacesParserErrors() {
     insaneluau::Decompiler d;
     Bytes b{0xFF, 0x03};
@@ -238,6 +289,12 @@ int main() {
     testAggregateConstantLimit();
     testInvalidLineInfoGapExponentRejected();
     testDebugLocalsMayOutnumberCodeWords();
+    testDeclaredStringTableMustFitBeforeReserve();
+    testDeclaredPrototypeTableMustFitBeforeReserve();
+    testDeclaredCodeMustFitBeforeReserve();
+    testDeclaredConstantsMustFitBeforeReserve();
+    testTableTemplateConstantIndicesAreValidated();
+    testDuplicateUserdataRemapsAreRejected();
     testDecompilerSurfacesParserErrors();
     testHugeInputRejectedByDecompiler();
 
