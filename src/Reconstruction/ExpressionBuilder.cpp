@@ -737,7 +737,7 @@ static bool buildStraightLine(FunctionContext& ctx,
                 } else {
                     // Open argument list: the final argument may be a multret call.
                     args = collectOpenArguments(
-                        regs, static_cast<std::uint32_t>(insn.a) + 2);
+                        regs, out, static_cast<std::uint32_t>(insn.a) + 2);
                     regs.clearOpenResult();
                 }
                 auto methodCall = std::make_shared<ast::MethodCallExpr>(
@@ -774,7 +774,7 @@ static bool buildStraightLine(FunctionContext& ctx,
                     args.push_back(regs.getRead(static_cast<std::uint32_t>(insn.a) + 1 + a, out));
             } else {
                 args = collectOpenArguments(
-                    regs, static_cast<std::uint32_t>(insn.a) + 1);
+                    regs, out, static_cast<std::uint32_t>(insn.a) + 1);
                 regs.clearOpenResult();
             }
             const bool multret = (insn.c == 0);
