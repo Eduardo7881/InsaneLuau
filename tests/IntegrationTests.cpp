@@ -128,6 +128,12 @@ void testRobloxServiceImportReconstruction() {
     CHECK(r.source.find("tostring(") != std::string::npos);
     CHECK(r.source.find("ClockTime.ClockTime") == std::string::npos);
     CHECK(r.source.find("Heartbeat.Connect.Parent") == std::string::npos);
+    CHECK(r.source.find("local RunService = game.RunService") != std::string::npos);
+    CHECK(r.source.find("local RS = game.ReplicatedStorage") != std::string::npos);
+    CHECK(r.source.find("local Lighting = game.Lighting") != std::string::npos);
+    CHECK(r.source.find("RunService.Heartbeat:Connect(function(dt)") != std::string::npos);
+    CHECK(r.source.find("print(tostring(dt))") != std::string::npos);
+    CHECK(r.source.find(":Connect(value)") == std::string::npos);
 }
 
 void testRobloxEventScriptPipeline() {
@@ -146,6 +152,8 @@ void testRobloxEventScriptPipeline() {
     CHECK(r.source.find("WaitForChild") != std::string::npos);
     CHECK(r.source.find("UserId") != std::string::npos);
     CHECK(r.source.find("pairs(") != std::string::npos);
+    CHECK(r.source.find("local Players = game:GetService(\"Players\")") != std::string::npos);
+    CHECK(r.source.find(":Connect(function(") != std::string::npos);
 }
 #endif
 } // namespace
