@@ -98,10 +98,13 @@ void testNumericForSource() {
     auto r = d.decompileBytes(std::string_view(
         reinterpret_cast<const char*>(bytes.data()), bytes.size()));
     IL_CHECK(r.success);
-    dumpSourceIfMissing("loops", r.source, "for ");
-    if (r.source.find("for ") == std::string::npos)
+    dumpSourceIfMissing("loops", r.source, "for i =");
+    dumpSourceIfMissing("loops", r.source, "total = total + i");
+    if (r.source.find("for i =") == std::string::npos ||
+        r.source.find("total = total + i") == std::string::npos)
         dumpLoopDiagnostics(r);
-    IL_CHECK(r.source.find("for") != std::string::npos);
+    IL_CHECK(r.source.find("for i =") != std::string::npos);
+    IL_CHECK(r.source.find("total = total + i") != std::string::npos);
 }
 
 void testMultipleReturnsAndVarargsSource() {
