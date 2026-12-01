@@ -64,8 +64,11 @@ struct MethodCallExpr : Expr {
     ExprPtr self;
     std::string method;
     std::vector<ExprPtr> args;
-    MethodCallExpr(ExprPtr s, std::string m, std::vector<ExprPtr> a)
-        : Expr(ExprKind::MethodCall), self(std::move(s)), method(std::move(m)), args(std::move(a)) {}
+    bool multret = false;
+    MethodCallExpr(ExprPtr s, std::string m, std::vector<ExprPtr> a,
+                   bool mr = false)
+        : Expr(ExprKind::MethodCall), self(std::move(s)),
+          method(std::move(m)), args(std::move(a)), multret(mr) {}
 };
 
 struct BinaryExpr : Expr {
