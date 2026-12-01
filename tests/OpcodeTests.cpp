@@ -113,7 +113,7 @@ std::vector<std::uint8_t> stringConstants(std::initializer_list<std::uint32_t> i
     };
     for (auto index : indices) {
         payload.push_back(3); // STRING constant tag
-        varint(index);
+        varint(index + 1); // Serialized string references are 1-based; zero means absent.
     }
     return payload;
 }
