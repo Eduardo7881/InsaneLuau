@@ -185,7 +185,7 @@ void testGenericForPrepVariantsHaveBodyAndExitEdges() {
     for (const auto prepOpcode : {Opcode::ForGPrep, Opcode::ForGPrepInext,
                                   Opcode::ForGPrepNext}) {
         auto fn = makeFunction({
-            I(prepOpcode, 0, 1, 0, 0, 0, 3), // skip the two-word FORGLOOP
+            I(prepOpcode, 0, 1, 0, 0, 0, 1), // VM target is the FORGLOOP tail at pc2
             I(Opcode::Move, 1, 1),
             I(Opcode::ForGLoop, 2, 2, 0, 0, 0, -2),
             I(Opcode::Return, 4, 1),
@@ -198,7 +198,8 @@ void testGenericForPrepVariantsHaveBodyAndExitEdges() {
         const auto* body = cfa.cfg.blockAtWord(1);
         const auto* exit = cfa.cfg.blockAtWord(4);
         IL_CHECK(prep != nullptr && body != nullptr && exit != nullptr);
-        IL_CHECK(prep->successors.size() == 2);
+        IL_CHECK(prep->successors.size() == 1);
+        IL_CHECK(prep->successors[0] == body->id);
         IL_CHECK(cfa.cfg.reducible);
         IL_CHECK(cfa.loops.size() == 1);
         IL_CHECK(cfa.loops[0].header == body->id);
