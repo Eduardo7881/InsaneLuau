@@ -81,14 +81,15 @@ BranchKind classifyBranch(const Instruction& insn) noexcept {
     case Opcode::Jump:
     case Opcode::JumpBack:
     case Opcode::JumpX:
-    // FORNPREP/FORGPREP jump *forward* to the loop tail unconditionally.
+        return BranchKind::Unconditional;
+
+    // Conditional two-target jumps.
+    // FOR*PREP skips the loop when its initial state is empty/invalid;
+    // otherwise execution falls through into the first iteration.
     case Opcode::ForNPrep:
     case Opcode::ForGPrep:
     case Opcode::ForGPrepInext:
     case Opcode::ForGPrepNext:
-        return BranchKind::Unconditional;
-
-    // Conditional two-target jumps.
     case Opcode::JumpIf:
     case Opcode::JumpIfNot:
     case Opcode::JumpIfEq:
