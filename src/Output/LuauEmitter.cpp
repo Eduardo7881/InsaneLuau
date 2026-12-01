@@ -76,7 +76,8 @@ std::string escapeString(const std::string& s) {
         case '\v': os << "\\v"; break;
         default:
             if (c < 32 || c == 127) {
-                os << '\\' << static_cast<int>(c);
+                os << '\\' << std::setw(3) << std::setfill('0')
+                   << static_cast<unsigned int>(c) << std::setfill(' ');
             } else {
                 os << static_cast<char>(c);
             }
