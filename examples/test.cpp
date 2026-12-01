@@ -36,7 +36,11 @@ int main(int argc, char** argv) {
     std::cout << "[1/3] Compiling Luau source...\n";
     std::string bytecode;
     try {
-        bytecode = Luau::compile(source);
+        Luau::CompileOptions compileOptions;
+        compileOptions.optimizationLevel = 1;
+        compileOptions.debugLevel = 2;
+        compileOptions.typeInfoLevel = 0;
+        bytecode = Luau::compile(source, compileOptions);
     } catch (const std::exception& e) {
         std::cerr << "Luau compilation failed: " << e.what() << '\n';
         return 1;
@@ -44,6 +48,10 @@ int main(int argc, char** argv) {
 
     if (bytecode.empty()) {
         std::cerr << "Error: Luau compiler returned empty bytecode.\n";
+        return 1;
+    }
+    if (bytecode[0] == '\0') {
+        std::cerr << "Luau compilation failed: " << bytecode.substr(1) << '\n';
         return 1;
     }
 
