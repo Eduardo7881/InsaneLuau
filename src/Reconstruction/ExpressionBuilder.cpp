@@ -289,6 +289,10 @@ void setMultipleRegisterValues(FunctionContext& ctx, ast::Block& out,
                                ast::ExprPtr value) {
     if (count == 0 || !value)
         return;
+    if (count == 1) {
+        setRegisterValue(ctx, out, regs, insn, firstReg, std::move(value));
+        return;
+    }
 
     std::vector<std::string> names;
     names.reserve(count);
