@@ -208,6 +208,26 @@ std::shared_ptr<ast::FunctionExpr> functionForProto(
     return (*ctx.moduleFunctions)[protoIndex];
 }
 
+std::shared_ptr<ast::FunctionExpr> functionForChild(
+    const FunctionContext& ctx, std::uint32_t childOperand) {
+    // NEWCLOSURE's D operand is an ordinal in the current prototype's
+    // child-prototype table. The table entries themselves are absolute
+    // indices into Chunk::prototypes.
+    if (ctx.proto && childOperand < ctx.proto->childIndices.size()) {
+        const std::uint32_t protoIndex = ctx.proto->childIndices[childOperand];
+        if (auto function = functionForProto(ctx, protoIndex))
+            return function;
+    }
+
+    // Be tolerant of bytecode producers that encode the absolute prototype
+    // index directly, and retain the pre-resolved child vector as a fallback.
+    if (auto function = functionForProto(ctx, childOperand))
+        return function;
+    if (childOperand < ctx.childFunctions.size())
+        return ctx.childFunctions[childOperand];
+    return nullptr;
+}
+
 } // namespace
 
 std::string inferFunctionName(const bytecode::Prototype& proto,
@@ -661,9 +681,12 @@ static bool buildStraightLine(FunctionContext& ctx,
         }
 
         case ir::Opcode::NewClosure: {
-            const std::uint32_t child = static_cast<std::uint32_t>(insn.d);
-            if (child < ctx.childFunctions.size() && ctx.childFunctions[child])
-                setRegisterValue(ctx, out, regs, insn, insn.a, ctx.childFunctions[child]);
+            if (insn.d < 0)
+                break;
+            if (auto function = functionForChild(
+                    ctx, static_cast<std::uint32_t>(insn.d))) {
+                setRegisterValue(ctx, out, regs, insn, insn.a, function);
+            }
             break;
         }
 
