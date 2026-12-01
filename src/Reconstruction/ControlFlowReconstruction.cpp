@@ -315,22 +315,54 @@ struct Structurer {
         return body;
     }
 
+    std::vector<ast::ExprPtr> loopSetupValues(
+        const ir::NaturalLoop& loop, ir::Opcode prepOpcode,
+        std::uint32_t base) const {
+        for (const auto& block : cfg.blocks) {
+            const auto* instruction = lastInsn(block.id);
+            if (!instruction || instruction->opcode != prepOpcode ||
+                instruction->a != base)
+                continue;
+
+            const auto target = ir::getJumpTarget(*instruction);
+            if (target < 0 ||
+                target >= static_cast<std::int64_t>(cfg.codeWordCount))
+                continue;
+            const auto targetBlock = cfg.blockOfWord[static_cast<std::size_t>(target)];
+            if (std::find(loop.blocks.begin(), loop.blocks.end(), targetBlock) ==
+                loop.blocks.end())
+                continue;
+
+            if (block.id < ctx.branchRegisterValues.size())
+                return ctx.branchRegisterValues[block.id];
+        }
+        return {};
+    }
+
+    ast::ExprPtr loopSetupRegister(
+        const std::vector<ast::ExprPtr>& values, std::uint32_t reg) const {
+        if (reg < values.size() && values[reg])
+            return values[reg];
+        return std::make_shared<ast::LocalExpr>(
+            ctx.naming.suggestForRegister(reg));
+    }
+
     ast::Block structureNumericFor(const ir::NaturalLoop& loop) {
         ast::Block out;
         const auto* instruction = loopInstruction(loop, ir::Opcode::ForNLoop);
         if (!instruction) return out;
 
         const std::uint32_t base = instruction->a;
+        const auto setupValues = loopSetupValues(loop, ir::Opcode::ForNPrep, base);
         const std::string variable = ctx.naming.suggestForRegister(base + 3);
         auto statement = std::make_shared<ast::NumericForStmt>();
         statement->var = variable;
-        // Luau's numeric-for register layout is [limit, step, index, variable].
-        statement->init = std::make_shared<ast::LocalExpr>(
-            ctx.naming.suggestForRegister(base + 2));
-        statement->limit = std::make_shared<ast::LocalExpr>(
-            ctx.naming.suggestForRegister(base));
-        statement->step = std::make_shared<ast::LocalExpr>(
-            ctx.naming.suggestForRegister(base + 1));
+        // FORNPREP initializes [limit, step, index, variable]. Reuse the
+        // expressions captured before the prep jump so constants and original
+        // parameter expressions survive instead of becoming invented locals.
+        statement->init = loopSetupRegister(setupValues, base + 2);
+        statement->limit = loopSetupRegister(setupValues, base);
+        statement->step = loopSetupRegister(setupValues, base + 1);
 
         for (const auto blockId : loop.blocks) {
             ast::Block part;
@@ -348,6 +380,7 @@ struct Structurer {
         if (!instruction) return out;
 
         const std::uint32_t base = instruction->a;
+        const auto setupValues = loopSetupValues(loop, ir::Opcode::ForGPrep, base);
         std::uint32_t variableCount = instruction->aux & 0xffu;
         if (variableCount == 0) variableCount = 1;
 
@@ -363,12 +396,9 @@ struct Structurer {
 
         // Luau's generic-for register layout is [generator, state, index,
         // variables...]. The generator call receives the first three values.
-        statement->exprs.push_back(std::make_shared<ast::LocalExpr>(
-            ctx.naming.suggestForRegister(base)));
-        statement->exprs.push_back(std::make_shared<ast::LocalExpr>(
-            ctx.naming.suggestForRegister(base + 1)));
-        statement->exprs.push_back(std::make_shared<ast::LocalExpr>(
-            ctx.naming.suggestForRegister(base + 2)));
+        statement->exprs.push_back(loopSetupRegister(setupValues, base));
+        statement->exprs.push_back(loopSetupRegister(setupValues, base + 1));
+        statement->exprs.push_back(loopSetupRegister(setupValues, base + 2));
 
         for (const auto blockId : loop.blocks) {
             ast::Block part;
