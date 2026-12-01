@@ -18,6 +18,43 @@ void dumpSourceIfMissing(const char* fixture, const std::string& source,
               << "':\n" << source << "\n";
 }
 
+void dumpLoopDiagnostics(const insaneluau::Result& result) {
+    if (!result.irModule || !result.analysis)
+        return;
+    for (std::size_t i = 0; i < result.irModule->functions.size(); ++i) {
+        const auto& fn = result.irModule->functions[i];
+        const auto& analysis = result.analysis->functions[i];
+        std::cerr << "FUNCTION #" << i << " reducible=" << analysis.cfg.reducible
+                  << " loops=" << analysis.loops.size() << "\\n";
+        for (const auto& insn : fn.instructions) {
+            std::cerr << "  pc=" << insn.pc << " op="
+                      << static_cast<unsigned int>(insn.opcode)
+                      << " A=" << static_cast<unsigned int>(insn.a)
+                      << " B=" << static_cast<unsigned int>(insn.b)
+                      << " C=" << static_cast<unsigned int>(insn.c)
+                      << " D=" << insn.d << " AUX=" << insn.aux
+                      << " size=" << static_cast<unsigned int>(insn.size) << "\\n";
+        }
+        for (const auto& block : analysis.cfg.blocks) {
+            std::cerr << "  B" << block.id << " [" << block.startPc << ","
+                      << block.endPc << ") succ=";
+            for (auto succ : block.successors) std::cerr << succ << ",";
+            std::cerr << " pred=";
+            for (auto pred : block.predecessors) std::cerr << pred << ",";
+            std::cerr << "\\n";
+        }
+        for (const auto& loop : analysis.loops) {
+            std::cerr << "  LOOP header=" << loop.header << " latches=";
+            for (auto latch : loop.latches) std::cerr << latch << ",";
+            std::cerr << " blocks=";
+            for (auto block : loop.blocks) std::cerr << block << ",";
+            std::cerr << " exits=";
+            for (auto exit : loop.exits) std::cerr << exit << ",";
+            std::cerr << "\\n";
+        }
+    }
+}
+
 #ifdef INSANELUAU_FIXTURE_DIR
 std::vector<std::uint8_t> readFixture(const std::string& name) {
     std::ifstream in(std::string(INSANELUAU_FIXTURE_DIR) + "/" + name + ".luac", std::ios::binary);
@@ -62,6 +99,8 @@ void testNumericForSource() {
         reinterpret_cast<const char*>(bytes.data()), bytes.size()));
     IL_CHECK(r.success);
     dumpSourceIfMissing("loops", r.source, "for ");
+    if (r.source.find("for ") == std::string::npos)
+        dumpLoopDiagnostics(r);
     IL_CHECK(r.source.find("for") != std::string::npos);
 }
 
