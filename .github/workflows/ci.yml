@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          -DINSANELUAU_BUILD_TESTS=ON
+          -DINSANELUAU_BUILD_EXAMPLES=ON
+          -DINSANELUAU_BUILD_ROUNDTRIP_TEST=ON
+          -DINSANELUAU_WITH_LUAU_FIXTURES=ON
+          -DINSANELUAU_WITH_LUAU_VALIDATION=ON
+
+      - name: Build
+        run: cmake --build build --parallel 2
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
