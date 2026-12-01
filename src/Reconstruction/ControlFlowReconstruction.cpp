@@ -331,12 +331,14 @@ struct Structurer {
             if (!matchesPrep)
                 continue;
 
-            const auto target = ir::getJumpTarget(*instruction);
-            if (target < 0 ||
-                target >= static_cast<std::int64_t>(cfg.codeWordCount))
+            const auto fallthrough =
+                static_cast<std::int64_t>(instruction->pc) + instruction->size;
+            if (fallthrough < 0 ||
+                fallthrough >= static_cast<std::int64_t>(cfg.codeWordCount))
                 continue;
-            const auto targetBlock = cfg.blockOfWord[static_cast<std::size_t>(target)];
-            if (std::find(loop.blocks.begin(), loop.blocks.end(), targetBlock) ==
+            const auto bodyBlock =
+                cfg.blockOfWord[static_cast<std::size_t>(fallthrough)];
+            if (std::find(loop.blocks.begin(), loop.blocks.end(), bodyBlock) ==
                 loop.blocks.end())
                 continue;
 
@@ -499,6 +501,26 @@ struct Structurer {
 
         while (cur != stop && cur != kNoBlock && cur < cfg.blocks.size()) {
             if (!visited.insert(cur).second) break;
+
+            const ir::Instruction* blockLast = lastInsn(cur);
+            if (blockLast &&
+                (blockLast->opcode == ir::Opcode::ForNPrep ||
+                 blockLast->opcode == ir::Opcode::ForGPrep ||
+                 blockLast->opcode == ir::Opcode::ForGPrepInext ||
+                 blockLast->opcode == ir::Opcode::ForGPrepNext)) {
+                // FOR*PREP is a conditional jump to the loop exit. Its
+                // fallthrough edge enters the first iteration. Preserve any
+                // source statements in the preheader, then continue at that
+                // fallthrough block so the natural loop can be structured.
+                emitStraightLine(cur, out);
+                const auto fallthrough =
+                    static_cast<std::int64_t>(blockLast->pc) + blockLast->size;
+                cur = (fallthrough >= 0 &&
+                       fallthrough < static_cast<std::int64_t>(cfg.codeWordCount))
+                    ? cfg.blockOfWord[static_cast<std::size_t>(fallthrough)]
+                    : kNoBlock;
+                continue;
+            }
 
             const ir::NaturalLoop* activeLoop = loopForHeader(cur);
             if (!activeLoop)
