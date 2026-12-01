@@ -110,6 +110,18 @@ private:
     std::vector<ast::ExprPtr> exprs_;
 };
 
+// B == 0 on CALL means arguments extend to the current open top. The
+// common nested-call pattern (f(g(x))) leaves the multret call in A+1.
+// Register writes are sequential in this linear reconstruction, so collect
+// the contiguous initialized argument range rather than silently dropping it.
+static std::vector<ast::ExprPtr> collectOpenArguments(
+    RegisterState& regs, std::uint32_t first, std::uint32_t limit) {
+    std::vector<ast::ExprPtr> args;
+    for (std::uint32_t reg = first; reg < limit && regs.hasValue(reg); ++reg)
+        args.push_back(regs.get(reg));
+    return args;
+}
+
 const bytecode::LocalVar* findLocalStartingAt(const FunctionContext& ctx,
                                                std::uint32_t reg,
                                                std::uint32_t pc,
@@ -574,6 +586,11 @@ static bool buildStraightLine(FunctionContext& ctx,
                     // B counts the function, implicit self, and explicit args.
                     for (std::uint32_t a = 0; a + 2 < callInsn.b; ++a)
                         args.push_back(regs.get(static_cast<std::uint32_t>(insn.a) + 2 + a));
+                } else {
+                    // Open argument list: the final argument may be a multret call.
+                    args = collectOpenArguments(
+                        regs, static_cast<std::uint32_t>(insn.a) + 2,
+                        ctx.proto->maxStackSize);
                 }
                 auto methodCall = std::make_shared<ast::MethodCallExpr>(
                     regs.get(insn.b), method, std::move(args));
@@ -598,6 +615,10 @@ static bool buildStraightLine(FunctionContext& ctx,
             if (insn.b != 0) {
                 for (std::uint32_t a = 0; a + 1 < insn.b; ++a)
                     args.push_back(regs.get(static_cast<std::uint32_t>(insn.a) + 1 + a));
+            } else {
+                args = collectOpenArguments(
+                    regs, static_cast<std::uint32_t>(insn.a) + 1,
+                    ctx.proto->maxStackSize);
             }
             const bool multret = (insn.c == 0);
             auto call = std::make_shared<ast::CallExpr>(
