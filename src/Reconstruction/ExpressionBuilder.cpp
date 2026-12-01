@@ -179,16 +179,43 @@ std::string debugLocalName(FunctionContext& ctx,
 // Write a VM register while recovering source-level local declarations from
 // debug lifetimes. Debug local start PCs can point at the producing instruction
 // or the instruction immediately following it, so accept both boundaries.
+bool emitNamedFunctionDeclaration(ast::Block& out,
+                                   const std::string& name,
+                                   const ast::ExprPtr& value) {
+    if (!value || value->kind != ast::ExprKind::Function ||
+        !naming::isValidIdentifier(name))
+        return false;
+
+    const auto function = std::static_pointer_cast<ast::FunctionExpr>(value);
+    if (function->debugName.empty() || function->debugName != name)
+        return false;
+
+    auto declaration = std::make_shared<ast::FunctionDeclStmt>();
+    declaration->name = name;
+    declaration->isLocal = true;
+    declaration->fn = function;
+    out.push_back(declaration);
+    return true;
+}
+
+void emitLocalDeclaration(ast::Block& out, const std::string& name,
+                          ast::ExprPtr value) {
+    if (emitNamedFunctionDeclaration(out, name, value))
+        return;
+
+    auto declaration = std::make_shared<ast::LocalAssignStmt>();
+    declaration->names.push_back(name);
+    declaration->values.push_back(std::move(value));
+    out.push_back(declaration);
+}
+
 void setRegisterValue(FunctionContext& ctx, ast::Block& out,
                       RegisterState& regs, const ir::Instruction& insn,
                       std::uint32_t reg, ast::ExprPtr value) {
     if (const auto* local = findLocalStartingAt(
             ctx, reg, insn.pc, insn.pc + insn.size)) {
         const std::string name = debugLocalName(ctx, *local);
-        auto declaration = std::make_shared<ast::LocalAssignStmt>();
-        declaration->names.push_back(name);
-        declaration->values.push_back(std::move(value));
-        out.push_back(declaration);
+        emitLocalDeclaration(out, name, std::move(value));
         regs.set(reg, std::make_shared<ast::LocalExpr>(name));
         return;
     }
@@ -196,10 +223,7 @@ void setRegisterValue(FunctionContext& ctx, ast::Block& out,
     if (const auto* local = findActiveLocal(ctx, reg, insn.pc)) {
         const std::string name = debugLocalName(ctx, *local);
         if (!regs.hasValue(reg)) {
-            auto declaration = std::make_shared<ast::LocalAssignStmt>();
-            declaration->names.push_back(name);
-            declaration->values.push_back(std::move(value));
-            out.push_back(declaration);
+            emitLocalDeclaration(out, name, std::move(value));
         } else {
             auto assignment = std::make_shared<ast::AssignStmt>();
             assignment->targets.push_back(std::make_shared<ast::LocalExpr>(name));
