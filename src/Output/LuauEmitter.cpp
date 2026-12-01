@@ -1,9 +1,12 @@
 #include "InsaneLuau/AST.hpp"
 
+#include <array>
+#include <charconv>
 #include <cmath>
 #include <cctype>
 #include <cstdint>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <string>
 
@@ -101,17 +104,30 @@ std::string formatNumber(double v) {
     if (std::isnan(v))       return "0/0";
     if (std::isinf(v))       return v < 0 ? "-math.huge" : "math.huge";
     if (v == 0.0)            return std::signbit(v) ? "-0" : "0";
-    // Integer?
-    if (v == static_cast<double>(static_cast<long long>(v)) &&
-        std::fabs(v) < 9.0e15) {
+
+    // Keep integer literals compact, but check the range before converting
+    // to avoid an out-of-range floating-point-to-integer conversion.
+    if (std::trunc(v) == v && std::fabs(v) <= 9.0e15) {
         return std::to_string(static_cast<long long>(v));
     }
+
+    // The no-precision overload emits the shortest decimal that round-trips
+    // to the same double. This avoids artifacts such as 3.1400000000000001.
+    std::array<char, 128> buffer{};
+    const auto result = std::to_chars(
+        buffer.data(), buffer.data() + buffer.size(), v,
+        std::chars_format::general);
+    if (result.ec == std::errc{})
+        return std::string(buffer.data(), result.ptr);
+
+    // Defensive fallback for standard libraries without floating to_chars.
     std::ostringstream os;
-    os << std::setprecision(17) << v;
+    os << std::setprecision(std::numeric_limits<double>::max_digits10) << v;
     return os.str();
 }
 
-void emitExpr(std::ostringstream& os, const ast::ExprPtr& e, int parentPrec = 0);
+void emitExpr(std::ostringstream& os, const ast::ExprPtr& e,
+              int parentPrec = 0, int indent = 0);
 
 void emitBlock(std::ostringstream& os, const ast::Block& block, int indent) {
     for (const auto& st : block) {
@@ -133,7 +149,7 @@ void emitBlock(std::ostringstream& os, const ast::Block& block, int indent) {
                 os << " = ";
                 for (std::size_t i = 0; i < la.values.size(); ++i) {
                     if (i) os << ", ";
-                    emitExpr(os, la.values[i]);
+                    emitExpr(os, la.values[i], 0, indent);
                 }
             }
             os << "\n";
@@ -143,12 +159,12 @@ void emitBlock(std::ostringstream& os, const ast::Block& block, int indent) {
             const auto& a = static_cast<const ast::AssignStmt&>(*st);
             for (std::size_t i = 0; i < a.targets.size(); ++i) {
                 if (i) os << ", ";
-                emitExpr(os, a.targets[i]);
+                emitExpr(os, a.targets[i], 0, indent);
             }
             os << " = ";
             for (std::size_t i = 0; i < a.values.size(); ++i) {
                 if (i) os << ", ";
-                emitExpr(os, a.values[i]);
+                emitExpr(os, a.values[i], 0, indent);
             }
             os << "\n";
             break;
@@ -156,7 +172,7 @@ void emitBlock(std::ostringstream& os, const ast::Block& block, int indent) {
         case ast::StmtKind::CallStmt: {
             const auto& c = static_cast<const ast::CallStmt&>(*st);
             os << pad;
-            emitExpr(os, c.call);
+            emitExpr(os, c.call, 0, indent);
             os << "\n";
             break;
         }
@@ -167,7 +183,7 @@ void emitBlock(std::ostringstream& os, const ast::Block& block, int indent) {
                 os << " ";
                 for (std::size_t i = 0; i < r.values.size(); ++i) {
                     if (i) os << ", ";
-                    emitExpr(os, r.values[i]);
+                    emitExpr(os, r.values[i], 0, indent);
                 }
             }
             os << "\n";
@@ -189,7 +205,7 @@ void emitBlock(std::ostringstream& os, const ast::Block& block, int indent) {
         case ast::StmtKind::While: {
             const auto& w = static_cast<const ast::WhileStmt&>(*st);
             os << pad << "while ";
-            emitExpr(os, w.condition);
+            emitExpr(os, w.condition, 0, indent);
             os << " do\n";
             emitBlock(os, w.body, indent + 1);
             os << pad << "end\n";
@@ -200,20 +216,20 @@ void emitBlock(std::ostringstream& os, const ast::Block& block, int indent) {
             os << pad << "repeat\n";
             emitBlock(os, r.body, indent + 1);
             os << pad << "until ";
-            emitExpr(os, r.condition);
+            emitExpr(os, r.condition, 0, indent);
             os << "\n";
             break;
         }
         case ast::StmtKind::NumericFor: {
             const auto& f = static_cast<const ast::NumericForStmt&>(*st);
             os << pad << "for " << f.var << " = ";
-            emitExpr(os, f.init);
+            emitExpr(os, f.init, 0, indent);
             os << ", ";
-            emitExpr(os, f.limit);
+            emitExpr(os, f.limit, 0, indent);
             if (f.step && !(f.step->kind == ast::ExprKind::Number &&
                             static_cast<const ast::NumberExpr&>(*f.step).value == 1.0)) {
                 os << ", ";
-                emitExpr(os, f.step);
+                emitExpr(os, f.step, 0, indent);
             }
             os << " do\n";
             emitBlock(os, f.body, indent + 1);
@@ -230,7 +246,7 @@ void emitBlock(std::ostringstream& os, const ast::Block& block, int indent) {
             os << " in ";
             for (std::size_t i = 0; i < f.exprs.size(); ++i) {
                 if (i) os << ", ";
-                emitExpr(os, f.exprs[i]);
+                emitExpr(os, f.exprs[i], 0, indent);
             }
             os << " do\n";
             emitBlock(os, f.body, indent + 1);
@@ -242,7 +258,7 @@ void emitBlock(std::ostringstream& os, const ast::Block& block, int indent) {
             bool first = true;
             for (const auto& br : f.branches) {
                 os << pad << (first ? "if " : "elseif ");
-                emitExpr(os, br.first);
+                emitExpr(os, br.first, 0, indent);
                 os << " then\n";
                 emitBlock(os, br.second, indent + 1);
                 first = false;
@@ -282,7 +298,8 @@ void emitBlock(std::ostringstream& os, const ast::Block& block, int indent) {
     }
 }
 
-void emitExpr(std::ostringstream& os, const ast::ExprPtr& e, int parentPrec) {
+void emitExpr(std::ostringstream& os, const ast::ExprPtr& e,
+              int parentPrec, int indent) {
     if (!e) { os << "nil"; return; }
     switch (e->kind) {
     case ast::ExprKind::Nil:    os << "nil"; break;
@@ -295,7 +312,7 @@ void emitExpr(std::ostringstream& os, const ast::ExprPtr& e, int parentPrec) {
     case ast::ExprKind::Global: os << static_cast<const ast::GlobalExpr&>(*e).name; break;
     case ast::ExprKind::Index: {
         const auto& i = static_cast<const ast::IndexExpr&>(*e);
-        emitExpr(os, i.table, 9);
+        emitExpr(os, i.table, 9, indent);
         if (i.key && i.key->kind == ast::ExprKind::String) {
             const auto& name = static_cast<const ast::StringExpr&>(*i.key).value;
             if (isIdentifier(name)) {
@@ -304,28 +321,28 @@ void emitExpr(std::ostringstream& os, const ast::ExprPtr& e, int parentPrec) {
             }
         }
         os << '[';
-        emitExpr(os, i.key, 0);
+        emitExpr(os, i.key, 0, indent);
         os << ']';
         break;
     }
     case ast::ExprKind::Call: {
         const auto& c = static_cast<const ast::CallExpr&>(*e);
-        emitExpr(os, c.callee, 9);
+        emitExpr(os, c.callee, 9, indent);
         os << '(';
         for (std::size_t i = 0; i < c.args.size(); ++i) {
             if (i) os << ", ";
-            emitExpr(os, c.args[i], 0);
+            emitExpr(os, c.args[i], 0, indent);
         }
         os << ')';
         break;
     }
     case ast::ExprKind::MethodCall: {
         const auto& m = static_cast<const ast::MethodCallExpr&>(*e);
-        emitExpr(os, m.self, 9);
+        emitExpr(os, m.self, 9, indent);
         os << ':' << m.method << '(';
         for (std::size_t i = 0; i < m.args.size(); ++i) {
             if (i) os << ", ";
-            emitExpr(os, m.args[i], 0);
+            emitExpr(os, m.args[i], 0, indent);
         }
         os << ')';
         break;
@@ -335,9 +352,9 @@ void emitExpr(std::ostringstream& os, const ast::ExprPtr& e, int parentPrec) {
         const int prec = precedence(b);
         const bool paren = prec < parentPrec;
         if (paren) os << '(';
-        emitExpr(os, b.lhs, prec);
+        emitExpr(os, b.lhs, prec, indent);
         os << ' ' << binOpString(b.op) << ' ';
-        emitExpr(os, b.rhs, prec + 1);
+        emitExpr(os, b.rhs, prec + 1, indent);
         if (paren) os << ')';
         break;
     }
@@ -346,7 +363,7 @@ void emitExpr(std::ostringstream& os, const ast::ExprPtr& e, int parentPrec) {
         if (u.op == ast::UnOp::Not) os << "not ";
         else if (u.op == ast::UnOp::Neg) os << '-';
         else if (u.op == ast::UnOp::Len) os << '#';
-        emitExpr(os, u.operand, 9);
+        emitExpr(os, u.operand, 9, indent);
         break;
     }
     case ast::ExprKind::Table: {
@@ -361,17 +378,20 @@ void emitExpr(std::ostringstream& os, const ast::ExprPtr& e, int parentPrec) {
                     os << static_cast<const ast::StringExpr&>(*field.key).value << " = ";
                 } else {
                     os << '[';
-                    emitExpr(os, field.key, 0);
+                    emitExpr(os, field.key, 0, indent);
                     os << "] = ";
                 }
             }
-            emitExpr(os, field.value, 0);
+            emitExpr(os, field.value, 0, indent);
         }
         os << '}';
         break;
     }
     case ast::ExprKind::Function: {
         const auto& f = static_cast<const ast::FunctionExpr&>(*e);
+        const bool needsParens = parentPrec >= 9;
+        const std::string pad(static_cast<std::size_t>(indent) * 4, ' ');
+        if (needsParens) os << '(';
         os << "function(";
         for (std::size_t i = 0; i < f.params.size(); ++i) {
             if (i) os << ", ";
@@ -379,8 +399,9 @@ void emitExpr(std::ostringstream& os, const ast::ExprPtr& e, int parentPrec) {
         }
         if (f.vararg) { if (!f.params.empty()) os << ", "; os << "..."; }
         os << ")\n";
-        emitBlock(os, f.body, 1);
-        os << "end";
+        emitBlock(os, f.body, indent + 1);
+        os << pad << "end";
+        if (needsParens) os << ')';
         break;
     }
     }
