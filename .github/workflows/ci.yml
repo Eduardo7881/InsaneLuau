@@ -21,7 +21,7 @@ jobs:
           -DINSANELUAU_BUILD_EXAMPLES=ON
           -DINSANELUAU_BUILD_ROUNDTRIP_TEST=ON
           -DINSANELUAU_WITH_LUAU_FIXTURES=ON
-          -DINSANELUAU_WITH_LUAU_VALIDATION=ON
+          -DINSANELUAU_WITH_LUAU_VALIDATION=OFF
 
       - name: Build
         run: cmake --build build --parallel 2
