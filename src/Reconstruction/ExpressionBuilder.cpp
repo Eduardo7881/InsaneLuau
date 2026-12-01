@@ -670,8 +670,13 @@ static bool buildStraightLine(FunctionContext& ctx,
                     st->call = std::move(methodCall);
                     out.push_back(st);
                     regs.invalidate(insn.a);
+                    regs.clearOpenResult();
                 } else {
                     setRegisterValue(ctx, out, regs, callInsn, insn.a, std::move(methodCall));
+                    if (callInsn.c == 0)
+                        regs.setOpenResult(insn.a);
+                    else
+                        regs.clearOpenResult();
                 }
                 ++i;
             }
