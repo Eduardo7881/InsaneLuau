@@ -24,7 +24,7 @@ struct Fixture { const char* name; };
 const Fixture kFixtures[] = {
     {"simple_arith"}, {"call_table"}, {"closures"},
     {"control_flow"}, {"strings"},    {"loops"}, {"while_loop"},
-    {"roblox_services"}, {"roblox_events"},
+    {"roblox_services"}, {"roblox_events"}, {"multireturns"},
 };
 
 #ifdef INSANELUAU_FIXTURE_DIR
