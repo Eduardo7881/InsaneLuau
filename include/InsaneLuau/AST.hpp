@@ -88,6 +88,7 @@ struct TableExpr : Expr {
 };
 
 struct FunctionExpr : Expr {
+    std::string debugName;
     std::vector<std::string> params;
     bool vararg = false;
     Block body;
