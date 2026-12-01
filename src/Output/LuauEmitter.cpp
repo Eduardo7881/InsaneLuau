@@ -9,6 +9,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <system_error>
 
 namespace insaneluau {
 namespace output {
