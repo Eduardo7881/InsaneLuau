@@ -1,0 +1,125 @@
+#include "InsaneLuau/Decompiler.hpp"
+
+#include <cstdint>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <string>
+#include <vector>
+
+namespace {
+int failures = 0;
+#define CHECK(c) do { if (!(c)) { std::cerr << "FAIL " << __LINE__ << " : " #c "\n"; ++failures; } } while (0)
+
+struct Fixture { const char* name; };
+
+const Fixture kFixtures[] = {
+    {"simple_arith"}, {"call_table"}, {"closures"},
+    {"control_flow"}, {"strings"},    {"loops"}, {"while_loop"},
+};
+
+#ifdef INSANELUAU_FIXTURE_DIR
+std::vector<std::uint8_t> readFixture(const std::string& name) {
+    std::ifstream in(std::string(INSANELUAU_FIXTURE_DIR) + "/" + name + ".luac", std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+void testFullPipelineAllFixtures() {
+    for (const auto& f : kFixtures) {
+        auto bytes = readFixture(f.name);
+        if (bytes.empty()) {
+            std::cerr << "missing fixture: " << f.name << "\n";
+            CHECK(false);
+            continue;
+        }
+        insaneluau::Decompiler d;
+        auto r = d.decompileBytes(std::string_view(
+            reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+        CHECK(r.success);
+        CHECK(!r.source.empty());
+        CHECK(r.stats.prototypeCount >= 1);
+        CHECK(r.stats.decodedInstructionCount >= 1);
+        CHECK(r.irModule != nullptr);
+        CHECK(r.analysis != nullptr);
+        CHECK(r.irModule->functions.size() == r.analysis->functions.size());
+    }
+}
+
+void testDeterministicOutput() {
+    for (const auto& f : kFixtures) {
+        auto bytes = readFixture(f.name);
+        if (bytes.empty()) continue;
+        insaneluau::Decompiler d1, d2;
+        auto r1 = d1.decompileBytes(std::string_view(
+            reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+        auto r2 = d2.decompileBytes(std::string_view(
+            reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+        CHECK(r1.success == r2.success);
+        CHECK(r1.source == r2.source);
+    }
+}
+
+void testStructuralKeywords() {
+    auto bytes = readFixture("control_flow");
+    if (!bytes.empty()) {
+        insaneluau::Decompiler d;
+        auto r = d.decompileBytes(std::string_view(
+            reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+        CHECK(r.success);
+        CHECK(r.source.find("return") != std::string::npos);
+    }
+
+    auto wl = readFixture("while_loop");
+    if (!wl.empty()) {
+        insaneluau::Decompiler d;
+        auto r = d.decompileBytes(std::string_view(
+            reinterpret_cast<const char*>(wl.data()), wl.size()));
+        CHECK(r.success);
+        CHECK(r.source.find("while") != std::string::npos ||
+              r.source.find("repeat") != std::string::npos);
+    }
+
+    auto loops = readFixture("loops");
+    if (!loops.empty()) {
+        insaneluau::Decompiler d;
+        auto r = d.decompileBytes(std::string_view(
+            reinterpret_cast<const char*>(loops.data()), loops.size()));
+        CHECK(r.success);
+        CHECK(r.source.find("for") != std::string::npos);
+    }
+
+    auto closures = readFixture("closures");
+    if (!closures.empty()) {
+        insaneluau::Decompiler d;
+        auto r = d.decompileBytes(std::string_view(
+            reinterpret_cast<const char*>(closures.data()), closures.size()));
+        CHECK(r.success);
+        CHECK(r.source.find("function") != std::string::npos);
+    }
+}
+
+void testIdenticalSerialisationAcrossRuns() {
+    auto bytes = readFixture("closures");
+    if (bytes.empty()) return;
+    insaneluau::Decompiler d;
+    auto r1 = d.decompileBytes(std::string_view(
+        reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    auto r2 = d.decompileBytes(std::string_view(
+        reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    CHECK(r1.source.size() == r2.source.size());
+    CHECK(r1.source == r2.source);
+}
+#endif
+} // namespace
+
+int main() {
+#ifdef INSANELUAU_FIXTURE_DIR
+    testFullPipelineAllFixtures();
+    testDeterministicOutput();
+    testStructuralKeywords();
+    testIdenticalSerialisationAcrossRuns();
+#endif
+    if (failures) { std::cerr << failures << " failures\n"; return 1; }
+    std::cout << "All integration tests passed\n";
+    return 0;
+}

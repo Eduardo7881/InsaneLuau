@@ -1,0 +1,589 @@
+#include "InsaneLuau/Reconstruction.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace insaneluau {
+namespace reconstruction {
+
+namespace {
+
+const std::string& constantString(const bytecode::Chunk& chunk,
+                                  const bytecode::Constant& c) {
+    static const std::string empty;
+    if (c.tag == bytecode::ConstantTag::String && c.stringIndex < chunk.strings.size())
+        return chunk.strings[c.stringIndex];
+    return empty;
+}
+
+std::string decodeImportPath(const bytecode::Chunk& chunk, std::uint32_t aux) {
+    const std::uint32_t len = aux >> 30;
+    std::string path;
+    for (std::uint32_t i = 0; i < len; ++i) {
+        const std::uint32_t idx = (aux >> (20 - 10 * i)) & 1023u;
+        if (idx < chunk.strings.size()) {
+            if (!path.empty()) path += '.';
+            path += chunk.strings[idx];
+        }
+    }
+    return path;
+}
+
+std::string lastComponent(const std::string& path) {
+    auto dot = path.find_last_of('.');
+    return (dot == std::string::npos) ? path : path.substr(dot + 1);
+}
+
+class RegisterState {
+public:
+    RegisterState(naming::NamingContext& naming, std::size_t reserveRegs)
+        : naming_(naming) {
+        exprs_.resize(reserveRegs);
+    }
+
+    ast::ExprPtr get(std::uint32_t reg) {
+        if (reg >= exprs_.size()) exprs_.resize(reg + 1);
+        if (!exprs_[reg]) {
+            const std::string& n = naming_.registerName(reg);
+            std::string name = n.empty() ? naming_.suggestForRegister(reg) : n;
+            exprs_[reg] = std::make_shared<ast::LocalExpr>(name);
+        }
+        return exprs_[reg];
+    }
+
+    void set(std::uint32_t reg, ast::ExprPtr e) {
+        if (reg >= exprs_.size()) exprs_.resize(reg + 1);
+        exprs_[reg] = std::move(e);
+    }
+
+    void invalidate(std::uint32_t from, std::uint32_t to = 0xFFFFFFFFu) {
+        const auto hi = std::min<std::uint32_t>(
+            to, static_cast<std::uint32_t>(exprs_.size()));
+        for (std::uint32_t r = from; r < hi; ++r) exprs_[r].reset();
+    }
+
+    std::vector<ast::ExprPtr> snapshot() const {
+        return exprs_;
+    }
+
+private:
+    naming::NamingContext& naming_;
+    std::vector<ast::ExprPtr> exprs_;
+};
+
+} // namespace
+
+std::string inferFunctionName(const bytecode::Prototype& proto,
+                              const bytecode::Chunk& chunk) {
+    if (proto.debug.present && proto.debug.debugNameIndex < chunk.strings.size()) {
+        const std::string& n = chunk.strings[proto.debug.debugNameIndex];
+        if (!n.empty()) return n;
+    }
+    return {};
+}
+
+// Emit the straight-line expression/statement stream for one function.
+// Control-flow reconstruction runs on top of the result in
+// ControlFlowReconstruction.cpp.
+static bool buildStraightLine(FunctionContext& ctx,
+                              ast::Block& out,
+                              RegisterState& regs,
+                              std::size_t firstInstruction = 0,
+                              std::size_t endInstruction = static_cast<std::size_t>(-1)) {
+    const auto& fn = *ctx.irFn;
+    const std::size_t end = std::min(endInstruction, fn.instructions.size());
+
+    for (std::size_t i = firstInstruction; i < end; ++i) {
+        const auto& insn = fn.instructions[i];
+
+        switch (insn.opcode) {
+        case ir::Opcode::Nop:
+        case ir::Opcode::Break:
+        case ir::Opcode::Coverage:
+            break;
+
+        case ir::Opcode::LoadNil:
+            regs.set(insn.a, std::make_shared<ast::NilExpr>());
+            break;
+
+        case ir::Opcode::LoadB:
+            regs.set(insn.a, std::make_shared<ast::BoolExpr>(insn.b != 0));
+            break;
+
+        case ir::Opcode::LoadN:
+            regs.set(insn.a, std::make_shared<ast::NumberExpr>(insn.d));
+            break;
+
+        case ir::Opcode::LoadK: {
+            const auto& proto = *ctx.proto;
+            const std::uint32_t k = static_cast<std::uint32_t>(insn.d);
+            if (k >= proto.constants.size()) break;
+            const auto& c = proto.constants[k];
+            switch (c.tag) {
+            case bytecode::ConstantTag::Nil:
+                regs.set(insn.a, std::make_shared<ast::NilExpr>()); break;
+            case bytecode::ConstantTag::Boolean:
+                regs.set(insn.a, std::make_shared<ast::BoolExpr>(c.boolValue)); break;
+            case bytecode::ConstantTag::Number:
+                regs.set(insn.a, std::make_shared<ast::NumberExpr>(c.numberValue)); break;
+            case bytecode::ConstantTag::String:
+                regs.set(insn.a, std::make_shared<ast::StringExpr>(
+                    constantString(*ctx.chunk, c))); break;
+            default: break;
+            }
+            break;
+        }
+
+        case ir::Opcode::Move:
+            regs.set(insn.a, regs.get(insn.b));
+            break;
+
+        case ir::Opcode::GetUpval:
+            regs.set(insn.a, std::make_shared<ast::UpvalueExpr>(
+                ctx.naming.suggestForUpvalue(insn.b)));
+            break;
+
+        case ir::Opcode::SetUpval: {
+            auto st = std::make_shared<ast::AssignStmt>();
+            st->targets.push_back(std::make_shared<ast::UpvalueExpr>(
+                ctx.naming.suggestForUpvalue(insn.b)));
+            st->values.push_back(regs.get(insn.a));
+            out.push_back(st);
+            break;
+        }
+
+        case ir::Opcode::GetGlobal: {
+            const auto& proto = *ctx.proto;
+            const std::uint32_t k = insn.aux;
+            if (k < proto.constants.size()) {
+                const auto& c = proto.constants[k];
+                const std::string name = constantString(*ctx.chunk, c);
+                regs.set(insn.a, std::make_shared<ast::GlobalExpr>(name));
+                if (!name.empty() && ctx.options && ctx.options->semanticNaming)
+                    ctx.naming.suggestForRegister(insn.a, lastComponent(name));
+            }
+            break;
+        }
+
+        case ir::Opcode::SetGlobal: {
+            const auto& proto = *ctx.proto;
+            const std::uint32_t k = insn.aux;
+            if (k < proto.constants.size()) {
+                const auto& c = proto.constants[k];
+                auto st = std::make_shared<ast::AssignStmt>();
+                st->targets.push_back(std::make_shared<ast::GlobalExpr>(
+                    constantString(*ctx.chunk, c)));
+                st->values.push_back(regs.get(insn.a));
+                out.push_back(st);
+            }
+            break;
+        }
+
+        case ir::Opcode::GetImport: {
+            const std::string path = decodeImportPath(*ctx.chunk, insn.aux);
+            if (!path.empty()) {
+                regs.set(insn.a, std::make_shared<ast::GlobalExpr>(path));
+                if (ctx.options && ctx.options->semanticNaming)
+                    ctx.naming.suggestForRegister(insn.a, lastComponent(path));
+            }
+            break;
+        }
+
+        case ir::Opcode::GetTableKs: {
+            const auto& proto = *ctx.proto;
+            const std::uint32_t k = insn.aux;
+            if (k < proto.constants.size()) {
+                const auto& c = proto.constants[k];
+                const std::string key = constantString(*ctx.chunk, c);
+                auto table = regs.get(insn.b);
+                auto kexpr = std::make_shared<ast::StringExpr>(key);
+                regs.set(insn.a, std::make_shared<ast::IndexExpr>(
+                    std::move(table), std::move(kexpr)));
+                if (ctx.options && ctx.options->semanticNaming)
+                    ctx.naming.suggestForRegister(insn.a, key);
+            }
+            break;
+        }
+
+        case ir::Opcode::SetTableKs: {
+            const auto& proto = *ctx.proto;
+            const std::uint32_t k = insn.aux;
+            if (k < proto.constants.size()) {
+                const auto& c = proto.constants[k];
+                // SETTABLEKS encodes the source value in A and the table in B.
+                auto table = regs.get(insn.b);
+                auto key = std::make_shared<ast::StringExpr>(constantString(*ctx.chunk, c));
+                auto value = regs.get(insn.a);
+                if (table && table->kind == ast::ExprKind::Table) {
+                    auto literal = std::static_pointer_cast<ast::TableExpr>(table);
+                    literal->fields.push_back({std::move(key), std::move(value), false});
+                } else {
+                    auto st = std::make_shared<ast::AssignStmt>();
+                    st->targets.push_back(std::make_shared<ast::IndexExpr>(
+                        std::move(table), std::move(key)));
+                    st->values.push_back(std::move(value));
+                    out.push_back(st);
+                }
+            }
+            break;
+        }
+
+        case ir::Opcode::GetTable: {
+            regs.set(insn.a, std::make_shared<ast::IndexExpr>(
+                regs.get(insn.b), regs.get(insn.c)));
+            break;
+        }
+
+        case ir::Opcode::SetTable: {
+            // SETTABLE A B C: R[B][R[C]] = R[A].
+            auto table = regs.get(insn.b);
+            auto value = regs.get(insn.a);
+            auto key = regs.get(insn.c);
+            if (table && table->kind == ast::ExprKind::Table) {
+                auto literal = std::static_pointer_cast<ast::TableExpr>(table);
+                literal->fields.push_back({std::move(key), std::move(value), false});
+            } else {
+                auto st = std::make_shared<ast::AssignStmt>();
+                st->targets.push_back(std::make_shared<ast::IndexExpr>(
+                    std::move(table), std::move(key)));
+                st->values.push_back(std::move(value));
+                out.push_back(st);
+            }
+            break;
+        }
+
+        case ir::Opcode::GetTableN:
+            // Luau's numeric table opcodes store an index-minus-one in C.
+            regs.set(insn.a, std::make_shared<ast::IndexExpr>(
+                regs.get(insn.b), std::make_shared<ast::NumberExpr>(insn.c + 1)));
+            break;
+
+        case ir::Opcode::SetTableN: {
+            // SETTABLEN A B C: R[B][C + 1] = R[A].
+            auto table = regs.get(insn.b);
+            auto value = regs.get(insn.a);
+            auto key = std::make_shared<ast::NumberExpr>(insn.c + 1);
+            if (table && table->kind == ast::ExprKind::Table) {
+                auto literal = std::static_pointer_cast<ast::TableExpr>(table);
+                const auto arrayCount = static_cast<std::uint32_t>(std::count_if(
+                    literal->fields.begin(), literal->fields.end(),
+                    [](const ast::TableExpr::Field& field) { return field.arrayLike; }));
+                const auto numericIndex = static_cast<std::uint32_t>(insn.c) + 1;
+                literal->fields.push_back({std::move(key), std::move(value),
+                                           numericIndex == arrayCount + 1});
+            } else {
+                auto st = std::make_shared<ast::AssignStmt>();
+                st->targets.push_back(std::make_shared<ast::IndexExpr>(
+                    std::move(table), std::move(key)));
+                st->values.push_back(std::move(value));
+                out.push_back(st);
+            }
+            break;
+        }
+
+        case ir::Opcode::Add:
+        case ir::Opcode::Sub:
+        case ir::Opcode::Mul:
+        case ir::Opcode::Div:
+        case ir::Opcode::Mod:
+        case ir::Opcode::Pow:
+        case ir::Opcode::IDiv: {
+            ast::BinOp op = ast::BinOp::Add;
+            if (insn.opcode == ir::Opcode::Sub)  op = ast::BinOp::Sub;
+            if (insn.opcode == ir::Opcode::Mul)  op = ast::BinOp::Mul;
+            if (insn.opcode == ir::Opcode::Div)  op = ast::BinOp::Div;
+            if (insn.opcode == ir::Opcode::Mod)  op = ast::BinOp::Mod;
+            if (insn.opcode == ir::Opcode::Pow)  op = ast::BinOp::Pow;
+            if (insn.opcode == ir::Opcode::IDiv) op = ast::BinOp::IDiv;
+            regs.set(insn.a, std::make_shared<ast::BinaryExpr>(
+                op, regs.get(insn.b), regs.get(insn.c)));
+            break;
+        }
+
+        case ir::Opcode::AddK:
+        case ir::Opcode::SubK:
+        case ir::Opcode::MulK:
+        case ir::Opcode::DivK:
+        case ir::Opcode::ModK:
+        case ir::Opcode::PowK:
+        case ir::Opcode::AndK:
+        case ir::Opcode::OrK:
+        case ir::Opcode::IDivK: {
+            const auto& proto = *ctx.proto;
+            if (insn.c >= proto.constants.size()) break;
+            const auto& constant = proto.constants[insn.c];
+            ast::ExprPtr rhs;
+            switch (constant.tag) {
+            case bytecode::ConstantTag::Nil:
+                rhs = std::make_shared<ast::NilExpr>(); break;
+            case bytecode::ConstantTag::Boolean:
+                rhs = std::make_shared<ast::BoolExpr>(constant.boolValue); break;
+            case bytecode::ConstantTag::Number:
+                rhs = std::make_shared<ast::NumberExpr>(constant.numberValue); break;
+            case bytecode::ConstantTag::String:
+                rhs = std::make_shared<ast::StringExpr>(constantString(*ctx.chunk, constant)); break;
+            default:
+                break;
+            }
+            if (!rhs) break;
+            ast::BinOp op = ast::BinOp::Add;
+            switch (insn.opcode) {
+            case ir::Opcode::SubK: op = ast::BinOp::Sub; break;
+            case ir::Opcode::MulK: op = ast::BinOp::Mul; break;
+            case ir::Opcode::DivK: op = ast::BinOp::Div; break;
+            case ir::Opcode::ModK: op = ast::BinOp::Mod; break;
+            case ir::Opcode::PowK: op = ast::BinOp::Pow; break;
+            case ir::Opcode::AndK: op = ast::BinOp::And; break;
+            case ir::Opcode::OrK: op = ast::BinOp::Or; break;
+            case ir::Opcode::IDivK: op = ast::BinOp::IDiv; break;
+            default: break;
+            }
+            regs.set(insn.a, std::make_shared<ast::BinaryExpr>(op, regs.get(insn.b), rhs));
+            break;
+        }
+
+        case ir::Opcode::And:
+        case ir::Opcode::Or:
+            regs.set(insn.a, std::make_shared<ast::BinaryExpr>(
+                insn.opcode == ir::Opcode::And ? ast::BinOp::And : ast::BinOp::Or,
+                regs.get(insn.b), regs.get(insn.c)));
+            break;
+
+        case ir::Opcode::SubRk:
+        case ir::Opcode::DivRk: {
+            const auto& proto = *ctx.proto;
+            if (insn.b >= proto.constants.size()) break;
+            const auto& constant = proto.constants[insn.b];
+            ast::ExprPtr lhs;
+            switch (constant.tag) {
+            case bytecode::ConstantTag::Nil: lhs = std::make_shared<ast::NilExpr>(); break;
+            case bytecode::ConstantTag::Boolean: lhs = std::make_shared<ast::BoolExpr>(constant.boolValue); break;
+            case bytecode::ConstantTag::Number: lhs = std::make_shared<ast::NumberExpr>(constant.numberValue); break;
+            case bytecode::ConstantTag::String: lhs = std::make_shared<ast::StringExpr>(constantString(*ctx.chunk, constant)); break;
+            default: break;
+            }
+            if (lhs) {
+                const auto op = insn.opcode == ir::Opcode::SubRk ? ast::BinOp::Sub : ast::BinOp::Div;
+                regs.set(insn.a, std::make_shared<ast::BinaryExpr>(op, lhs, regs.get(insn.c)));
+            }
+            break;
+        }
+
+        case ir::Opcode::Concat: {
+            ast::ExprPtr value = regs.get(insn.b);
+            for (std::uint32_t r = static_cast<std::uint32_t>(insn.b) + 1; r <= insn.c; ++r) {
+                value = std::make_shared<ast::BinaryExpr>(
+                    ast::BinOp::Concat, std::move(value), regs.get(r));
+            }
+            regs.set(insn.a, std::move(value));
+            break;
+        }
+
+        case ir::Opcode::Not:
+            regs.set(insn.a, std::make_shared<ast::UnaryExpr>(
+                ast::UnOp::Not, regs.get(insn.b)));
+            break;
+        case ir::Opcode::Minus:
+            regs.set(insn.a, std::make_shared<ast::UnaryExpr>(
+                ast::UnOp::Neg, regs.get(insn.b)));
+            break;
+        case ir::Opcode::Length:
+            regs.set(insn.a, std::make_shared<ast::UnaryExpr>(
+                ast::UnOp::Len, regs.get(insn.b)));
+            break;
+
+        case ir::Opcode::NameCall: {
+            if (i + 1 < fn.instructions.size() &&
+                fn.instructions[i + 1].opcode == ir::Opcode::Call) {
+                const auto& callInsn = fn.instructions[i + 1];
+                const auto& proto = *ctx.proto;
+                std::string method;
+                if (insn.aux < proto.constants.size())
+                    method = constantString(*ctx.chunk, proto.constants[insn.aux]);
+
+                std::vector<ast::ExprPtr> args;
+                if (callInsn.b != 0) {
+                    // B counts the function, implicit self, and explicit args.
+                    for (std::uint32_t a = 0; a + 2 < callInsn.b; ++a)
+                        args.push_back(regs.get(static_cast<std::uint32_t>(insn.a) + 2 + a));
+                }
+                auto methodCall = std::make_shared<ast::MethodCallExpr>(
+                    regs.get(insn.b), method, std::move(args));
+                if (ctx.options && ctx.options->semanticNaming)
+                    ctx.naming.suggestForRegister(insn.b, method);
+
+                if (callInsn.c == 1) {
+                    auto st = std::make_shared<ast::CallStmt>();
+                    st->call = std::move(methodCall);
+                    out.push_back(st);
+                    regs.invalidate(insn.a);
+                } else {
+                    regs.set(insn.a, std::move(methodCall));
+                }
+                ++i;
+            }
+            break;
+        }
+
+        case ir::Opcode::Call: {
+            std::vector<ast::ExprPtr> args;
+            if (insn.b != 0) {
+                for (std::uint32_t a = 0; a + 1 < insn.b; ++a)
+                    args.push_back(regs.get(static_cast<std::uint32_t>(insn.a) + 1 + a));
+            }
+            const bool multret = (insn.c == 0);
+            auto call = std::make_shared<ast::CallExpr>(
+                regs.get(insn.a), std::move(args), multret);
+            if (insn.c == 1) {
+                auto st = std::make_shared<ast::CallStmt>();
+                st->call = std::move(call);
+                out.push_back(st);
+                regs.invalidate(insn.a);
+            } else {
+                regs.set(insn.a, std::move(call));
+            }
+            break;
+        }
+
+        case ir::Opcode::Return: {
+            auto st = std::make_shared<ast::ReturnStmt>();
+            if (insn.b != 0) {
+                for (std::uint32_t a = 0; a + 1 < insn.b; ++a)
+                    st->values.push_back(regs.get(static_cast<std::uint8_t>(insn.a + a)));
+            }
+            out.push_back(st);
+            break;
+        }
+
+        case ir::Opcode::LoadKx: {
+            const auto& proto = *ctx.proto;
+            if (insn.aux < proto.constants.size()) {
+                const auto& c = proto.constants[insn.aux];
+                switch (c.tag) {
+                case bytecode::ConstantTag::Nil:
+                    regs.set(insn.a, std::make_shared<ast::NilExpr>()); break;
+                case bytecode::ConstantTag::Boolean:
+                    regs.set(insn.a, std::make_shared<ast::BoolExpr>(c.boolValue)); break;
+                case bytecode::ConstantTag::Number:
+                    regs.set(insn.a, std::make_shared<ast::NumberExpr>(c.numberValue)); break;
+                case bytecode::ConstantTag::String:
+                    regs.set(insn.a, std::make_shared<ast::StringExpr>(constantString(*ctx.chunk, c))); break;
+                default: break;
+                }
+            }
+            break;
+        }
+
+        case ir::Opcode::NewTable:
+            regs.set(insn.a, std::make_shared<ast::TableExpr>());
+            break;
+
+        case ir::Opcode::DupTable:
+            // The compact table-template constant layout varies by bytecode
+            // version. Preserve the table value without inventing key/value
+            // pairs when the reader has not decoded a portable representation.
+            regs.set(insn.a, std::make_shared<ast::TableExpr>());
+            break;
+
+        case ir::Opcode::SetList: {
+            // SETLIST A B C AUX: table R[A], values start at R[B],
+            // count is C - 1, and AUX is the zero-based starting array index.
+            auto table = regs.get(insn.a);
+            if (table && table->kind == ast::ExprKind::Table && insn.c > 1) {
+                auto literal = std::static_pointer_cast<ast::TableExpr>(table);
+                const std::uint32_t count = static_cast<std::uint32_t>(insn.c - 1);
+                for (std::uint32_t item = 0; item < count; ++item) {
+                    const auto sourceReg = static_cast<std::uint32_t>(insn.b) + item;
+                    const auto numericIndex = static_cast<std::uint32_t>(insn.aux) + item + 1;
+                    const auto arrayCount = static_cast<std::uint32_t>(std::count_if(
+                        literal->fields.begin(), literal->fields.end(),
+                        [](const ast::TableExpr::Field& field) { return field.arrayLike; }));
+                    literal->fields.push_back({
+                        std::make_shared<ast::NumberExpr>(numericIndex),
+                        regs.get(sourceReg), numericIndex == arrayCount + 1});
+                }
+            }
+            // C == 0 denotes an open-ended/multi-return range. Its exact
+            // runtime arity cannot be recovered from this instruction alone.
+            break;
+        }
+
+        case ir::Opcode::NewClosure: {
+            const std::uint32_t child = static_cast<std::uint32_t>(insn.d);
+            if (child < ctx.childFunctions.size() && ctx.childFunctions[child])
+                regs.set(insn.a, ctx.childFunctions[child]);
+            break;
+        }
+
+        case ir::Opcode::Capture:
+        case ir::Opcode::DupClosure:
+        case ir::Opcode::PrepVarArgs:
+        case ir::Opcode::CloseUpvals:
+        case ir::Opcode::FastCall:
+        case ir::Opcode::FastCall1:
+        case ir::Opcode::FastCall2:
+        case ir::Opcode::FastCall2K:
+        case ir::Opcode::FastCall3:
+        case ir::Opcode::NativeCall:
+        case ir::Opcode::ForNPrep:
+        case ir::Opcode::ForNLoop:
+        case ir::Opcode::ForGPrep:
+        case ir::Opcode::ForGPrepInext:
+        case ir::Opcode::ForGPrepNext:
+        case ir::Opcode::ForGLoop:
+            break;
+
+        case ir::Opcode::GetVarArgs:
+            regs.set(insn.a, std::make_shared<ast::VarargExpr>());
+            break;
+
+        default:
+            break;
+        }
+    }
+
+    return true;
+}
+
+bool reconstructModule(const ir::Module& module,
+                       const ir::ModuleAnalysis& analysis,
+                       const bytecode::Chunk& chunk,
+                       const Options& options,
+                       Diagnostics& diagnostics,
+                       ast::Block& outMain,
+                       std::vector<std::shared_ptr<ast::FunctionExpr>>& outFunctions);
+
+ast::Block buildFunctionStraightLine(FunctionContext& ctx) {
+    ast::Block out;
+    out.reserve(ctx.irFn->instructions.size());
+    RegisterState regs(ctx.naming, ctx.irFn->maxStackSize);
+    buildStraightLine(ctx, out, regs);
+    return out;
+}
+
+std::vector<ast::Block> buildFunctionBlockBodies(FunctionContext& ctx) {
+    const auto& cfg = ctx.cfa->cfg;
+    std::vector<ast::Block> bodies(cfg.blocks.size());
+    ctx.branchRegisterValues.assign(cfg.blocks.size(), {});
+    RegisterState regs(ctx.naming, ctx.irFn->maxStackSize);
+
+    // Instructions in each block are contiguous in the decoded instruction
+    // vector. Reusing one register state keeps names and expression values
+    // stable while the blocks are visited in bytecode order.
+    for (const auto& block : cfg.blocks) {
+        if (block.instructionIndices.empty()) continue;
+        const std::size_t first = block.instructionIndices.front();
+        const std::size_t end = static_cast<std::size_t>(block.instructionIndices.back()) + 1;
+        buildStraightLine(ctx, bodies[block.id], regs, first, end);
+        ctx.branchRegisterValues[block.id] = regs.snapshot();
+    }
+    return bodies;
+}
+
+} // namespace reconstruction
+} // namespace insaneluau
