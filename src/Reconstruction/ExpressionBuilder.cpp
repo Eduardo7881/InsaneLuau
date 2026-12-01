@@ -940,7 +940,82 @@ std::vector<ast::Block> buildFunctionBlockBodies(FunctionContext& ctx) {
         if (block.instructionIndices.empty()) continue;
         const std::size_t first = block.instructionIndices.front();
         const std::size_t end = static_cast<std::size_t>(block.instructionIndices.back()) + 1;
-        buildStraightLine(ctx, bodies[block.id], regs, first, end);
+        std::size_t bodyStart = first;
+
+        // At a structured loop header, the VM registers contain iteration
+        // state from the previous setup pass. Replace those values with the
+        // source-level loop variables before reconstructing body expressions.
+        // This prevents the initial numeric bound from leaking into the body.
+        for (const auto& loop : ctx.cfa->loops) {
+            if (loop.header != block.id)
+                continue;
+
+            const ir::Instruction* loopTail = nullptr;
+            const auto findTail = [&](std::uint32_t blockId) -> const ir::Instruction* {
+                if (blockId >= cfg.blocks.size() ||
+                    cfg.blocks[blockId].instructionIndices.empty())
+                    return nullptr;
+                const auto tailIndex = cfg.blocks[blockId].instructionIndices.back();
+                return tailIndex < ctx.irFn->instructions.size()
+                    ? &ctx.irFn->instructions[tailIndex] : nullptr;
+            };
+
+            loopTail = findTail(loop.header);
+            if (!loopTail ||
+                (loopTail->opcode != ir::Opcode::ForNLoop &&
+                 loopTail->opcode != ir::Opcode::ForGLoop)) {
+                loopTail = nullptr;
+                for (const auto latch : loop.latches) {
+                    const auto* candidate = findTail(latch);
+                    if (candidate &&
+                        (candidate->opcode == ir::Opcode::ForNLoop ||
+                         candidate->opcode == ir::Opcode::ForGLoop)) {
+                        loopTail = candidate;
+                        break;
+                    }
+                }
+            }
+            if (!loopTail)
+                continue;
+
+            const std::uint32_t base = loopTail->a;
+            if (loopTail->opcode == ir::Opcode::ForNLoop) {
+                std::uint32_t variableReg = base + 2;
+                const auto& firstInstruction = ctx.irFn->instructions[first];
+                if (firstInstruction.opcode == ir::Opcode::Move &&
+                    firstInstruction.b == base + 2 &&
+                    firstInstruction.a != base + 2) {
+                    variableReg = firstInstruction.a;
+                    ++bodyStart; // omit the compiler-generated index copy
+                }
+
+                const std::string& known = ctx.naming.registerName(variableReg);
+                const std::string variableName = known.empty()
+                    ? ctx.naming.suggestForRegister(variableReg)
+                    : known;
+                regs.set(variableReg,
+                         std::make_shared<ast::LocalExpr>(variableName));
+            } else {
+                std::uint32_t variableCount = loopTail->aux & 0xffu;
+                if (variableCount == 0)
+                    variableCount = 1;
+
+                for (std::uint32_t variable = 0; variable < variableCount; ++variable) {
+                    const std::uint32_t reg = base + 3 + variable;
+                    const std::string fallback = variable == 0 ? "key" :
+                        (variable == 1 ? "value" : "value" + std::to_string(variable));
+                    const std::string& known = ctx.naming.registerName(reg);
+                    const std::string variableName = known.empty()
+                        ? ctx.naming.suggestForRegister(reg, fallback)
+                        : known;
+                    regs.set(reg,
+                             std::make_shared<ast::LocalExpr>(variableName));
+                }
+            }
+        }
+
+        if (bodyStart < end)
+            buildStraightLine(ctx, bodies[block.id], regs, bodyStart, end);
         ctx.branchRegisterValues[block.id] = regs.snapshot();
     }
     return bodies;
