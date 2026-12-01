@@ -64,6 +64,8 @@ void testClosuresSource() {
         reinterpret_cast<const char*>(bytes.data()), bytes.size()));
     IL_CHECK(r.success);
     IL_CHECK(r.source.find("function") != std::string::npos);
+    IL_CHECK(r.source.find("local function makeCounter()") != std::string::npos);
+    IL_CHECK(r.source.find("return function()") != std::string::npos);
 }
 #endif
 } // namespace
