@@ -176,9 +176,8 @@ std::string debugLocalName(FunctionContext& ctx,
     return ctx.naming.suggestForRegister(local.reg, raw);
 }
 
-// Write a VM register while recovering source-level local declarations from
-// debug lifetimes. Debug local start PCs can point at the producing instruction
-// or the instruction immediately following it, so accept both boundaries.
+// Emit a named local function only when prototype debug metadata confirms
+// that its source name matches the local variable being reconstructed.
 bool emitNamedFunctionDeclaration(ast::Block& out,
                                    const std::string& name,
                                    const ast::ExprPtr& value) {
@@ -209,6 +208,9 @@ void emitLocalDeclaration(ast::Block& out, const std::string& name,
     out.push_back(declaration);
 }
 
+// Write a VM register while recovering source-level local declarations from
+// debug lifetimes. Debug local start PCs can point at the producing instruction
+// or the instruction immediately following it, so accept both boundaries.
 void setRegisterValue(FunctionContext& ctx, ast::Block& out,
                       RegisterState& regs, const ir::Instruction& insn,
                       std::uint32_t reg, ast::ExprPtr value) {
