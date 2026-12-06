@@ -164,3 +164,46 @@ if (INSANELUAU_BUILD_BENCHMARKS)
         message(WARNING "INSANELUAU_BUILD_BENCHMARKS requires INSANELUAU_WITH_LUAU_FIXTURES=ON")
     endif()
 endif()
+
+# ---- Advanced naming, closure, expression, and AST validation tests ----
+add_executable(insaneluau_advanced_reconstruction_tests AdvancedReconstructionTests.cpp)
+target_link_libraries(insaneluau_advanced_reconstruction_tests PRIVATE InsaneLuau::InsaneLuau)
+if (MSVC)
+    target_compile_options(insaneluau_advanced_reconstruction_tests PRIVATE /W4)
+else()
+    target_compile_options(insaneluau_advanced_reconstruction_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME insaneluau_advanced_reconstruction_tests
+    COMMAND insaneluau_advanced_reconstruction_tests)
+
+add_executable(insaneluau_ssa_tests SsaTests.cpp)
+target_link_libraries(insaneluau_ssa_tests PRIVATE InsaneLuau::InsaneLuau)
+if (MSVC)
+    target_compile_options(insaneluau_ssa_tests PRIVATE /W4)
+else()
+    target_compile_options(insaneluau_ssa_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME insaneluau_ssa_tests COMMAND insaneluau_ssa_tests)
+
+
+# Runtime equivalence tests compile source, decompile it, recompile the output,
+# and execute both bytecodes in separate Luau VM states. They are optional so
+# the standalone library keeps its dependency-free default build.
+if (INSANELUAU_BUILD_ROUNDTRIP_TEST)
+    if (TARGET Luau.VM AND TARGET Luau.Compiler)
+        add_executable(insaneluau_semantic_equivalence_tests SemanticEquivalenceTests.cpp)
+        target_link_libraries(insaneluau_semantic_equivalence_tests
+            PRIVATE InsaneLuau::InsaneLuau Luau.Compiler Luau.VM)
+        if (MSVC)
+            target_compile_options(insaneluau_semantic_equivalence_tests PRIVATE /W4)
+        else()
+            target_compile_options(insaneluau_semantic_equivalence_tests PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+        add_test(NAME insaneluau_semantic_equivalence_tests
+            COMMAND insaneluau_semantic_equivalence_tests)
+    else()
+        message(WARNING
+            "INSANELUAU_BUILD_ROUNDTRIP_TEST is ON, but Luau.VM/Luau.Compiler "
+            "targets are unavailable; semantic equivalence tests are skipped.")
+    endif()
+endif()

@@ -58,6 +58,47 @@ struct DominatorInfo {
 };
 
 // -----------------------------------------------------------------------------
+// Register SSA (static single assignment) analysis
+// -----------------------------------------------------------------------------
+constexpr std::uint32_t kNoSsaValue = 0xFFFFFFFFu;
+constexpr std::uint32_t kNoInstruction = 0xFFFFFFFFu;
+
+struct SsaValueRef {
+    std::uint32_t reg = 0;
+    std::uint32_t value = kNoSsaValue;
+};
+
+struct SsaIncomingValue {
+    std::uint32_t predecessor = kNoBlock;
+    std::uint32_t value = kNoSsaValue;
+};
+
+struct SsaValue {
+    std::uint32_t id = kNoSsaValue;
+    std::uint32_t reg = 0;
+    std::uint32_t version = 0;
+    std::uint32_t definitionBlock = kNoBlock;
+    std::uint32_t definitionInstruction = kNoInstruction;
+    bool isPhi = false;
+    bool isLiveIn = false;
+    std::vector<SsaIncomingValue> incoming;
+};
+
+struct SsaInstructionInfo {
+    std::vector<SsaValueRef> uses;
+    std::vector<SsaValueRef> definitions;
+};
+
+struct SsaAnalysis {
+    std::vector<SsaValue> values;                    // indexed by value id
+    std::vector<SsaInstructionInfo> instructions;   // indexed by IR instruction
+    std::vector<std::vector<std::uint32_t>> blockPhiValues;
+    std::vector<std::vector<std::uint32_t>> dominatorChildren;
+    std::vector<std::vector<std::uint32_t>> dominanceFrontier;
+    std::uint64_t phiCount = 0;
+};
+
+// -----------------------------------------------------------------------------
 // Natural loops
 // -----------------------------------------------------------------------------
 struct NaturalLoop {
@@ -70,11 +111,46 @@ struct NaturalLoop {
 };
 
 // -----------------------------------------------------------------------------
+// Fastcall fast-path / fallback metadata
+// -----------------------------------------------------------------------------
+struct FastCallSite {
+    std::uint32_t instructionIndex = kNoInstruction;
+    std::uint32_t block = kNoBlock;
+    std::uint32_t slowPathBlock = kNoBlock;
+    std::uint32_t mergeBlock = kNoBlock;
+    std::uint32_t fallbackCallInstruction = kNoInstruction;
+    std::uint32_t builtinFunction = 0;
+    std::vector<std::uint32_t> fallbackSetupInstructions;
+    bool hasFallbackCall = false;
+};
+
+enum class CaptureKind : std::uint8_t { Value = 0, Reference = 1, Upvalue = 2, Unknown = 0xff };
+
+struct ClosureCaptureInfo {
+    std::uint32_t instructionIndex = kNoInstruction;
+    std::uint32_t upvalueIndex = 0;
+    CaptureKind kind = CaptureKind::Unknown;
+    std::uint32_t sourceIndex = 0; // parent register for VAL/REF, upvalue index for UPVAL
+    std::uint32_t reachingSsaValue = kNoSsaValue;
+};
+
+struct ClosureSite {
+    std::uint32_t instructionIndex = kNoInstruction;
+    std::uint32_t childFunctionIndex = kNoInstruction;
+    std::uint32_t expectedCaptureCount = 0;
+    bool complete = false;
+    std::vector<ClosureCaptureInfo> captures;
+};
+
+// -----------------------------------------------------------------------------
 // Per-function analysis result
 // -----------------------------------------------------------------------------
 struct ControlFlowAnalysis {
     ControlFlowGraph cfg;
     DominatorInfo    dominators;
+    SsaAnalysis      ssa;
+    std::vector<FastCallSite> fastCalls;
+    std::vector<ClosureSite> closures;
     std::vector<NaturalLoop> loops;
     std::vector<std::uint32_t> unreachableBlocks;
 };
@@ -97,6 +173,14 @@ bool buildControlFlowGraph(const Function& fn, ControlFlowGraph& out,
 
 // Compute immediate dominators and post-dominators. Requires a populated CFG.
 void computeDominators(ControlFlowGraph& cfg, DominatorInfo& out);
+
+// Construct register SSA using dominance frontiers and dominator-tree
+// renaming. The pass is conservative for open/multiple-return instructions:
+// it records the statically identifiable register window and marks dynamic
+// results at their base register.
+bool buildSsa(const Function& fn, const ControlFlowGraph& cfg,
+              const DominatorInfo& dominators, SsaAnalysis& out,
+              Diagnostics& diagnostics);
 
 // Find natural loops using the dominator tree. Requires CFG + dominators.
 // Also updates cfg.reducible based on the Hecht–Ullman criterion.

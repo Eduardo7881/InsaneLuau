@@ -4,8 +4,11 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <limits>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace insaneluau {
@@ -67,6 +70,205 @@ bool decodeImportPath(const bytecode::Prototype& proto,
 std::string lastComponent(const std::string& path) {
     auto dot = path.find_last_of('.');
     return (dot == std::string::npos) ? path : path.substr(dot + 1);
+}
+
+
+bool literalTruthy(const ast::ExprPtr& value, bool& out) {
+    if (!value) return false;
+    switch (value->kind) {
+    case ast::ExprKind::Nil: out = false; return true;
+    case ast::ExprKind::Bool:
+        out = static_cast<const ast::BoolExpr&>(*value).value; return true;
+    case ast::ExprKind::Number:
+    case ast::ExprKind::Integer:
+    case ast::ExprKind::String:
+        out = true; return true;
+    default: return false;
+    }
+}
+
+bool literalNumber(const ast::ExprPtr& value, double& out) {
+    if (!value) return false;
+    if (value->kind == ast::ExprKind::Number) {
+        out = static_cast<const ast::NumberExpr&>(*value).value;
+        return true;
+    }
+    // IntegerExpr stores an exact signed 64-bit value. Converting it to
+    // double can silently change values above 2^53 (for example 2^53 + 1),
+    // so leave integer arithmetic untouched unless a future exact-int folder
+    // can prove that the operation is representable without overflow.
+    return false;
+}
+
+ast::ExprPtr simplifyExpressionImpl(ast::ExprPtr expression) {
+    if (!expression) return expression;
+    switch (expression->kind) {
+    case ast::ExprKind::Unary: {
+        auto unary = std::static_pointer_cast<ast::UnaryExpr>(expression);
+        unary->operand = simplifyExpressionImpl(std::move(unary->operand));
+        if (unary->op == ast::UnOp::Not) {
+            bool truth = false;
+            if (literalTruthy(unary->operand, truth))
+                return std::make_shared<ast::BoolExpr>(!truth);
+            if (unary->operand && unary->operand->kind == ast::ExprKind::Binary) {
+                auto binary = std::static_pointer_cast<ast::BinaryExpr>(unary->operand);
+                // `not (a and b)` / `not (a or b)` can be transformed with
+                // De Morgan while preserving short-circuit order and boolean
+                // results. In contrast, `not not x` must NOT be reduced to x:
+                // Lua/Luau return a boolean there, even when x is a non-boolean.
+                if (binary->op == ast::BinOp::And || binary->op == ast::BinOp::Or) {
+                    const auto operation = binary->op == ast::BinOp::And
+                        ? ast::BinOp::Or : ast::BinOp::And;
+                    auto left = std::make_shared<ast::UnaryExpr>(
+                        ast::UnOp::Not, std::move(binary->lhs));
+                    auto right = std::make_shared<ast::UnaryExpr>(
+                        ast::UnOp::Not, std::move(binary->rhs));
+                    return simplifyExpressionImpl(std::make_shared<ast::BinaryExpr>(
+                        operation, std::move(left), std::move(right)));
+                }
+                // Negating equality/inequality is exact even for values with
+                // metamethods. Do not invert ordering comparisons: NaN makes
+                // `not (a < b)` observably different from `a >= b`.
+                if (binary->op == ast::BinOp::Eq || binary->op == ast::BinOp::Ne) {
+                    binary->op = binary->op == ast::BinOp::Eq
+                        ? ast::BinOp::Ne : ast::BinOp::Eq;
+                    return binary;
+                }
+            }
+        } else if (unary->op == ast::UnOp::Neg) {
+            double number = 0.0;
+            if (literalNumber(unary->operand, number))
+                return std::make_shared<ast::NumberExpr>(-number);
+        } else if (unary->op == ast::UnOp::Len && unary->operand &&
+                   unary->operand->kind == ast::ExprKind::String) {
+            const auto& value = static_cast<const ast::StringExpr&>(*unary->operand).value;
+            return std::make_shared<ast::IntegerExpr>(static_cast<std::int64_t>(value.size()));
+        }
+        return expression;
+    }
+    case ast::ExprKind::Binary: {
+        auto binary = std::static_pointer_cast<ast::BinaryExpr>(expression);
+        binary->lhs = simplifyExpressionImpl(std::move(binary->lhs));
+        binary->rhs = simplifyExpressionImpl(std::move(binary->rhs));
+
+        // Luau's and/or return operands, not normalized booleans. Only fold
+        // when the left side is a literal whose truthiness is known.
+        bool leftTruth = false;
+        if ((binary->op == ast::BinOp::And || binary->op == ast::BinOp::Or) &&
+            literalTruthy(binary->lhs, leftTruth)) {
+            if (binary->op == ast::BinOp::And)
+                return leftTruth ? binary->rhs : binary->lhs;
+            return leftTruth ? binary->lhs : binary->rhs;
+        }
+
+        if (binary->lhs && binary->rhs &&
+            binary->lhs->kind == ast::ExprKind::Integer &&
+            binary->rhs->kind == ast::ExprKind::Integer) {
+            const auto lhsInteger = static_cast<const ast::IntegerExpr&>(*binary->lhs).value;
+            const auto rhsInteger = static_cast<const ast::IntegerExpr&>(*binary->rhs).value;
+            switch (binary->op) {
+            case ast::BinOp::Eq: return std::make_shared<ast::BoolExpr>(lhsInteger == rhsInteger);
+            case ast::BinOp::Ne: return std::make_shared<ast::BoolExpr>(lhsInteger != rhsInteger);
+            case ast::BinOp::Lt: return std::make_shared<ast::BoolExpr>(lhsInteger < rhsInteger);
+            case ast::BinOp::Le: return std::make_shared<ast::BoolExpr>(lhsInteger <= rhsInteger);
+            case ast::BinOp::Gt: return std::make_shared<ast::BoolExpr>(lhsInteger > rhsInteger);
+            case ast::BinOp::Ge: return std::make_shared<ast::BoolExpr>(lhsInteger >= rhsInteger);
+            default: break;
+            }
+        }
+
+        double lhs = 0.0, rhs = 0.0;
+        if (literalNumber(binary->lhs, lhs) && literalNumber(binary->rhs, rhs)) {
+            switch (binary->op) {
+            case ast::BinOp::Add: return std::make_shared<ast::NumberExpr>(lhs + rhs);
+            case ast::BinOp::Sub: return std::make_shared<ast::NumberExpr>(lhs - rhs);
+            case ast::BinOp::Mul: return std::make_shared<ast::NumberExpr>(lhs * rhs);
+            case ast::BinOp::Div: return std::make_shared<ast::NumberExpr>(lhs / rhs);
+            case ast::BinOp::Mod:
+                return std::make_shared<ast::NumberExpr>(rhs == 0.0
+                    ? std::numeric_limits<double>::quiet_NaN()
+                    : lhs - std::floor(lhs / rhs) * rhs);
+            case ast::BinOp::IDiv:
+                return std::make_shared<ast::NumberExpr>(std::floor(lhs / rhs));
+            case ast::BinOp::Pow: return std::make_shared<ast::NumberExpr>(std::pow(lhs, rhs));
+            case ast::BinOp::Eq: return std::make_shared<ast::BoolExpr>(lhs == rhs);
+            case ast::BinOp::Ne: return std::make_shared<ast::BoolExpr>(lhs != rhs);
+            case ast::BinOp::Lt: return std::make_shared<ast::BoolExpr>(lhs < rhs);
+            case ast::BinOp::Le: return std::make_shared<ast::BoolExpr>(lhs <= rhs);
+            case ast::BinOp::Gt: return std::make_shared<ast::BoolExpr>(lhs > rhs);
+            case ast::BinOp::Ge: return std::make_shared<ast::BoolExpr>(lhs >= rhs);
+            default: break;
+            }
+        }
+
+        if (binary->lhs && binary->rhs) {
+            if (binary->lhs->kind == ast::ExprKind::String &&
+                binary->rhs->kind == ast::ExprKind::String) {
+                const auto& left = static_cast<const ast::StringExpr&>(*binary->lhs).value;
+                const auto& right = static_cast<const ast::StringExpr&>(*binary->rhs).value;
+                if (binary->op == ast::BinOp::Concat)
+                    return std::make_shared<ast::StringExpr>(left + right);
+                if (binary->op == ast::BinOp::Eq)
+                    return std::make_shared<ast::BoolExpr>(left == right);
+                if (binary->op == ast::BinOp::Ne)
+                    return std::make_shared<ast::BoolExpr>(left != right);
+                if (binary->op == ast::BinOp::Lt)
+                    return std::make_shared<ast::BoolExpr>(left < right);
+                if (binary->op == ast::BinOp::Le)
+                    return std::make_shared<ast::BoolExpr>(left <= right);
+                if (binary->op == ast::BinOp::Gt)
+                    return std::make_shared<ast::BoolExpr>(left > right);
+                if (binary->op == ast::BinOp::Ge)
+                    return std::make_shared<ast::BoolExpr>(left >= right);
+            }
+            if (binary->op == ast::BinOp::Eq || binary->op == ast::BinOp::Ne) {
+                bool equal = false;
+                bool comparable = true;
+                if (binary->lhs->kind == ast::ExprKind::Nil ||
+                    binary->rhs->kind == ast::ExprKind::Nil) {
+                    equal = binary->lhs->kind == ast::ExprKind::Nil &&
+                            binary->rhs->kind == ast::ExprKind::Nil;
+                } else if (binary->lhs->kind == ast::ExprKind::Bool &&
+                           binary->rhs->kind == ast::ExprKind::Bool) {
+                    equal = static_cast<const ast::BoolExpr&>(*binary->lhs).value ==
+                            static_cast<const ast::BoolExpr&>(*binary->rhs).value;
+                } else comparable = false;
+                if (comparable)
+                    return std::make_shared<ast::BoolExpr>(
+                        binary->op == ast::BinOp::Eq ? equal : !equal);
+            }
+        }
+        return expression;
+    }
+    case ast::ExprKind::Index: {
+        auto index = std::static_pointer_cast<ast::IndexExpr>(expression);
+        index->table = simplifyExpressionImpl(std::move(index->table));
+        index->key = simplifyExpressionImpl(std::move(index->key));
+        return expression;
+    }
+    case ast::ExprKind::Call: {
+        auto call = std::static_pointer_cast<ast::CallExpr>(expression);
+        call->callee = simplifyExpressionImpl(std::move(call->callee));
+        for (auto& arg : call->args) arg = simplifyExpressionImpl(std::move(arg));
+        return expression;
+    }
+    case ast::ExprKind::MethodCall: {
+        auto call = std::static_pointer_cast<ast::MethodCallExpr>(expression);
+        call->self = simplifyExpressionImpl(std::move(call->self));
+        for (auto& arg : call->args) arg = simplifyExpressionImpl(std::move(arg));
+        return expression;
+    }
+    case ast::ExprKind::Table: {
+        auto table = std::static_pointer_cast<ast::TableExpr>(expression);
+        for (auto& field : table->fields) {
+            field.key = simplifyExpressionImpl(std::move(field.key));
+            field.value = simplifyExpressionImpl(std::move(field.value));
+        }
+        return expression;
+    }
+    default:
+        return expression;
+    }
 }
 
 class RegisterState {
@@ -278,6 +480,7 @@ void emitLocalDeclaration(ast::Block& out, const std::string& name,
 void setRegisterValue(FunctionContext& ctx, ast::Block& out,
                       RegisterState& regs, const ir::Instruction& insn,
                       std::uint32_t reg, ast::ExprPtr value) {
+    value = simplifyExpressionImpl(std::move(value));
     const std::uint32_t localStartBoundary =
         (insn.opcode == ir::Opcode::NewClosure ||
          insn.opcode == ir::Opcode::DupClosure)
@@ -314,6 +517,7 @@ void setMultipleRegisterValues(FunctionContext& ctx, ast::Block& out,
                                std::uint32_t firstReg,
                                std::uint32_t count,
                                ast::ExprPtr value) {
+    value = simplifyExpressionImpl(std::move(value));
     if (count == 0 || !value)
         return;
     if (count == 1) {
@@ -391,6 +595,10 @@ std::shared_ptr<ast::FunctionExpr> functionForChild(
 
 } // namespace
 
+ast::ExprPtr simplifyExpression(ast::ExprPtr expression) {
+    return simplifyExpressionImpl(std::move(expression));
+}
+
 std::string inferFunctionName(const bytecode::Prototype& proto,
                               const bytecode::Chunk& chunk) {
     if (proto.debug.debugNameIndex < chunk.strings.size()) {
@@ -398,6 +606,263 @@ std::string inferFunctionName(const bytecode::Prototype& proto,
         if (!n.empty()) return n;
     }
     return {};
+}
+
+// Seed semantic names before any register is materialized as a fallback local.
+// Direct provenance (globals/imports/property reads) outranks weaker hints
+// inferred from writes and copies.
+void inferSemanticRegisterNames(FunctionContext& ctx) {
+    if (!ctx.options || !ctx.options->semanticNaming || !ctx.irFn ||
+        !ctx.proto || !ctx.chunk) return;
+
+    struct Candidate { int score = -1; std::string name; bool ambiguous = false; };
+    std::unordered_map<std::uint32_t, Candidate> candidates;
+    const auto offer = [&](std::uint32_t reg, const std::string& raw, int score) {
+        if (raw.empty() || !naming::isValidIdentifier(naming::sanitizeIdentifier(raw)))
+            return;
+        auto& current = candidates[reg];
+        if (current.score < 0) {
+            current.score = score;
+            current.name = raw;
+            return;
+        }
+        if (current.name != raw) {
+            // One VM register can be reused for unrelated values. Do not
+            // assign a confident-looking name when different definitions
+            // imply different source concepts.
+            current.ambiguous = true;
+            if (score > current.score) {
+                current.score = score;
+                current.name = raw;
+            }
+            return;
+        }
+        current.score = std::max(current.score, score);
+    };
+
+    // Track only string literals held in registers. This is intentionally a
+    // small forward data-flow pass: it lets GETTABLE infer a property name
+    // when Luau emitted `R[A] = R[B][R[C]]` instead of GETTABLEKS.
+    std::vector<std::string> stringRegisters(ctx.irFn->maxStackSize);
+    for (const auto& insn : ctx.irFn->instructions) {
+        switch (insn.opcode) {
+        case ir::Opcode::LoadK:
+        case ir::Opcode::LoadKx: {
+            const std::uint32_t constantIndex = insn.opcode == ir::Opcode::LoadK
+                ? (insn.d < 0 ? static_cast<std::uint32_t>(-1) : static_cast<std::uint32_t>(insn.d))
+                : insn.aux;
+            if (insn.a < stringRegisters.size() &&
+                constantIndex < ctx.proto->constants.size()) {
+                stringRegisters[insn.a] = constantString(
+                    *ctx.chunk, ctx.proto->constants[constantIndex]);
+            }
+            break;
+        }
+        case ir::Opcode::Move:
+            if (insn.a < stringRegisters.size() && insn.b < stringRegisters.size())
+                stringRegisters[insn.a] = stringRegisters[insn.b];
+            break;
+        case ir::Opcode::GetGlobal: {
+            if (insn.aux < ctx.proto->constants.size()) {
+                const auto name = constantString(*ctx.chunk, ctx.proto->constants[insn.aux]);
+                if (!name.empty()) offer(insn.a, lastComponent(name), 100);
+            }
+            break;
+        }
+        case ir::Opcode::GetImport: {
+            std::string path;
+            if (decodeImportPath(*ctx.proto, *ctx.chunk, insn.d, insn.aux, path))
+                offer(insn.a, lastComponent(path), 100);
+            break;
+        }
+        case ir::Opcode::GetTableKs: {
+            if (insn.aux < ctx.proto->constants.size()) {
+                const auto key = constantString(*ctx.chunk, ctx.proto->constants[insn.aux]);
+                if (!key.empty()) offer(insn.a, key, 90);
+            }
+            break;
+        }
+        case ir::Opcode::GetTable:
+            if (insn.c < stringRegisters.size() && !stringRegisters[insn.c].empty())
+                offer(insn.a, stringRegisters[insn.c], 85);
+            break;
+        case ir::Opcode::SetTableKs: {
+            if (insn.aux < ctx.proto->constants.size()) {
+                const auto key = constantString(*ctx.chunk, ctx.proto->constants[insn.aux]);
+                if (!key.empty()) offer(insn.a, key, 40);
+            }
+            break;
+        }
+        case ir::Opcode::SetGlobal: {
+            if (insn.aux < ctx.proto->constants.size()) {
+                const auto name = constantString(*ctx.chunk, ctx.proto->constants[insn.aux]);
+                if (!name.empty()) offer(insn.a, lastComponent(name), 35);
+            }
+            break;
+        }
+        case ir::Opcode::NameCall: {
+            if (insn.aux >= ctx.proto->constants.size()) break;
+            const auto method = constantString(*ctx.chunk, ctx.proto->constants[insn.aux]);
+            if (method.empty()) break;
+            // NAMECALL is followed by CALL, which writes its result back to A.
+            // Strip common getter prefixes to provide a cautious result hint.
+            std::string result = method;
+            for (const char* prefix : {"Find", "WaitFor", "Get"}) {
+                const std::string p(prefix);
+                if (result.compare(0, p.size(), p) == 0 && result.size() > p.size()) {
+                    result.erase(0, p.size());
+                    break;
+                }
+            }
+            if (!result.empty()) offer(insn.a, result, 75);
+            break;
+        }
+        default:
+            break;
+        }
+
+        if (ir::classifyBranch(insn) != ir::BranchKind::None) {
+            std::fill(stringRegisters.begin(), stringRegisters.end(), std::string{});
+        }
+
+        switch (insn.opcode) {
+        case ir::Opcode::LoadNil: case ir::Opcode::LoadB: case ir::Opcode::LoadN:
+        case ir::Opcode::GetGlobal: case ir::Opcode::GetUpval: case ir::Opcode::SetUpval:
+        case ir::Opcode::GetImport: case ir::Opcode::GetTable: case ir::Opcode::GetTableKs:
+        case ir::Opcode::GetTableN: case ir::Opcode::NewClosure: case ir::Opcode::NameCall:
+        case ir::Opcode::Call: case ir::Opcode::Add: case ir::Opcode::Sub:
+        case ir::Opcode::Mul: case ir::Opcode::Div: case ir::Opcode::Mod:
+        case ir::Opcode::Pow: case ir::Opcode::AddK: case ir::Opcode::SubK:
+        case ir::Opcode::MulK: case ir::Opcode::DivK: case ir::Opcode::ModK:
+        case ir::Opcode::PowK: case ir::Opcode::And: case ir::Opcode::Or:
+        case ir::Opcode::Concat: case ir::Opcode::Not: case ir::Opcode::Minus:
+        case ir::Opcode::Length: case ir::Opcode::NewTable: case ir::Opcode::DupTable:
+        case ir::Opcode::GetVarArgs: case ir::Opcode::DupClosure: case ir::Opcode::SubRk:
+        case ir::Opcode::DivRk: case ir::Opcode::IDiv: case ir::Opcode::IDivK:
+            if (insn.a < stringRegisters.size() &&
+                insn.opcode != ir::Opcode::LoadK && insn.opcode != ir::Opcode::LoadKx &&
+                insn.opcode != ir::Opcode::Move)
+                stringRegisters[insn.a].clear();
+            break;
+        default:
+            break;
+        }
+    }
+
+    // SSA-aware context inference handles values that meet at a control-flow
+    // join. A hint is accepted only when every incoming value agrees, avoiding
+    // the misleading "last textual definition wins" behavior across branches.
+    if (ctx.cfa && ctx.cfa->ssa.instructions.size() == ctx.irFn->instructions.size()) {
+        const auto useValue = [&](std::uint32_t instructionIndex,
+                                  std::uint32_t reg) -> std::uint32_t {
+            if (instructionIndex >= ctx.cfa->ssa.instructions.size())
+                return ir::kNoSsaValue;
+            for (const auto& use : ctx.cfa->ssa.instructions[instructionIndex].uses)
+                if (use.reg == reg) return use.value;
+            return ir::kNoSsaValue;
+        };
+        std::function<std::string(std::uint32_t, unsigned)> stringForValue;
+        stringForValue = [&](std::uint32_t valueId, unsigned depth) -> std::string {
+            if (depth > 12 || valueId >= ctx.cfa->ssa.values.size()) return {};
+            const auto& value = ctx.cfa->ssa.values[valueId];
+            if (value.isPhi) {
+                std::string result;
+                for (const auto& incoming : value.incoming) {
+                    const auto candidate = stringForValue(incoming.value, depth + 1);
+                    if (candidate.empty()) return {};
+                    if (result.empty()) result = candidate;
+                    else if (result != candidate) return {};
+                }
+                return result;
+            }
+            if (value.isLiveIn || value.definitionInstruction >= ctx.irFn->instructions.size())
+                return {};
+            const auto index = value.definitionInstruction;
+            const auto& def = ctx.irFn->instructions[index];
+            std::uint32_t constantIndex = ir::kNoSsaValue;
+            if (def.opcode == ir::Opcode::LoadK && def.d >= 0)
+                constantIndex = static_cast<std::uint32_t>(def.d);
+            else if (def.opcode == ir::Opcode::LoadKx)
+                constantIndex = def.aux;
+            else if (def.opcode == ir::Opcode::Move)
+                return stringForValue(useValue(index, def.b), depth + 1);
+            if (constantIndex >= ctx.proto->constants.size()) return {};
+            return constantString(*ctx.chunk, ctx.proto->constants[constantIndex]);
+        };
+
+        std::function<std::string(std::uint32_t, unsigned)> nameForValue;
+        nameForValue = [&](std::uint32_t valueId, unsigned depth) -> std::string {
+            if (depth > 12 || valueId >= ctx.cfa->ssa.values.size()) return {};
+            const auto& value = ctx.cfa->ssa.values[valueId];
+            if (value.isPhi) {
+                std::string result;
+                for (const auto& incoming : value.incoming) {
+                    const auto candidate = nameForValue(incoming.value, depth + 1);
+                    if (candidate.empty()) return {};
+                    if (result.empty()) result = candidate;
+                    else if (result != candidate) return {};
+                }
+                return result;
+            }
+            if (value.isLiveIn || value.definitionInstruction >= ctx.irFn->instructions.size())
+                return {};
+            const auto index = value.definitionInstruction;
+            const auto& def = ctx.irFn->instructions[index];
+            if (def.opcode == ir::Opcode::GetGlobal && def.aux < ctx.proto->constants.size())
+                return lastComponent(constantString(*ctx.chunk, ctx.proto->constants[def.aux]));
+            if (def.opcode == ir::Opcode::GetImport) {
+                std::string path;
+                if (decodeImportPath(*ctx.proto, *ctx.chunk, def.d, def.aux, path))
+                    return lastComponent(path);
+            }
+            if (def.opcode == ir::Opcode::GetTableKs && def.aux < ctx.proto->constants.size())
+                return constantString(*ctx.chunk, ctx.proto->constants[def.aux]);
+            if (def.opcode == ir::Opcode::GetTable)
+                return stringForValue(useValue(index, def.c), depth + 1);
+            if (def.opcode == ir::Opcode::Move)
+                return nameForValue(useValue(index, def.b), depth + 1);
+            if (def.opcode == ir::Opcode::NameCall && def.aux < ctx.proto->constants.size()) {
+                std::string method = constantString(*ctx.chunk, ctx.proto->constants[def.aux]);
+                for (const char* prefix : {"Find", "WaitFor", "Get"}) {
+                    const std::string p(prefix);
+                    if (method.compare(0, p.size(), p) == 0 && method.size() > p.size()) {
+                        method.erase(0, p.size());
+                        break;
+                    }
+                }
+                return method;
+            }
+            return {};
+        };
+
+        for (const auto& value : ctx.cfa->ssa.values) {
+            const auto name = nameForValue(value.id, 0);
+            if (!name.empty())
+                offer(value.reg, name, value.isPhi ? 88 : 82);
+        }
+    }
+
+    for (unsigned pass = 0; pass < 4; ++pass) {
+        for (const auto& insn : ctx.irFn->instructions) {
+            if (insn.opcode != ir::Opcode::Move) continue;
+            const auto source = candidates.find(insn.b);
+            if (source == candidates.end() || source->second.score < 50) continue;
+            offer(insn.a, source->second.name, source->second.score - 5);
+        }
+    }
+
+    std::vector<std::pair<std::uint32_t, Candidate>> ordered;
+    ordered.reserve(candidates.size());
+    for (const auto& entry : candidates) ordered.push_back(entry);
+    std::sort(ordered.begin(), ordered.end(), [](const auto& left, const auto& right) {
+        if (left.second.score != right.second.score)
+            return left.second.score > right.second.score;
+        return left.first < right.first;
+    });
+    for (const auto& entry : ordered) {
+        if (!entry.second.ambiguous && ctx.naming.registerName(entry.first).empty())
+            ctx.naming.suggestForRegister(entry.first, entry.second.name);
+    }
 }
 
 // Emit the straight-line expression/statement stream for one function.
@@ -444,6 +909,8 @@ static bool buildStraightLine(FunctionContext& ctx,
                 setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::BoolExpr>(c.boolValue)); break;
             case bytecode::ConstantTag::Number:
                 setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::NumberExpr>(c.numberValue)); break;
+            case bytecode::ConstantTag::IntegerDeprecated:
+                setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::IntegerExpr>(c.integerValue)); break;
             case bytecode::ConstantTag::String:
                 setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::StringExpr>(
                     constantString(*ctx.chunk, c))); break;
@@ -838,6 +1305,8 @@ static bool buildStraightLine(FunctionContext& ctx,
                     setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::BoolExpr>(c.boolValue)); break;
                 case bytecode::ConstantTag::Number:
                     setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::NumberExpr>(c.numberValue)); break;
+                case bytecode::ConstantTag::IntegerDeprecated:
+                    setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::IntegerExpr>(c.integerValue)); break;
                 case bytecode::ConstantTag::String:
                     setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::StringExpr>(constantString(*ctx.chunk, c))); break;
                 default: break;
@@ -850,12 +1319,49 @@ static bool buildStraightLine(FunctionContext& ctx,
             setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::TableExpr>());
             break;
 
-        case ir::Opcode::DupTable:
-            // The compact table-template constant layout varies by bytecode
-            // version. Preserve the table value without inventing key/value
-            // pairs when the reader has not decoded a portable representation.
-            setRegisterValue(ctx, out, regs, insn, insn.a, std::make_shared<ast::TableExpr>());
+        case ir::Opcode::DupTable: {
+            auto table = std::make_shared<ast::TableExpr>();
+            if (insn.d >= 0 && static_cast<std::size_t>(insn.d) < ctx.proto->constants.size()) {
+                const auto& tableConstant = ctx.proto->constants[static_cast<std::size_t>(insn.d)];
+                if (tableConstant.tag == bytecode::ConstantTag::TableWithConstants) {
+                    const auto makeConstantExpression = [&](std::uint32_t constantIndex) -> ast::ExprPtr {
+                        if (constantIndex >= ctx.proto->constants.size()) return {};
+                        const auto& constant = ctx.proto->constants[constantIndex];
+                        switch (constant.tag) {
+                        case bytecode::ConstantTag::Nil:
+                            return std::make_shared<ast::NilExpr>();
+                        case bytecode::ConstantTag::Boolean:
+                            return std::make_shared<ast::BoolExpr>(constant.boolValue);
+                        case bytecode::ConstantTag::Number:
+                            return std::make_shared<ast::NumberExpr>(constant.numberValue);
+                        case bytecode::ConstantTag::IntegerDeprecated:
+                            return std::make_shared<ast::IntegerExpr>(constant.integerValue);
+                        case bytecode::ConstantTag::String:
+                            if (constant.stringIndex < ctx.chunk->strings.size())
+                                return std::make_shared<ast::StringExpr>(
+                                    ctx.chunk->strings[constant.stringIndex]);
+                            return {};
+                        default:
+                            return {};
+                        }
+                    };
+                    const std::size_t count = std::min(
+                        tableConstant.tableKeys.size(), tableConstant.tableValues.size());
+                    table->fields.reserve(count);
+                    for (std::size_t field = 0; field < count; ++field) {
+                        auto key = makeConstantExpression(tableConstant.tableKeys[field]);
+                        auto value = makeConstantExpression(tableConstant.tableValues[field]);
+                        if (key && value)
+                            table->fields.push_back({std::move(key), std::move(value), false});
+                        else if (ctx.diagnostics)
+                            ctx.diagnostics->warning("IL5011",
+                                "A DUPTABLE constant field could not be represented as a source literal");
+                    }
+                }
+            }
+            setRegisterValue(ctx, out, regs, insn, insn.a, std::move(table));
             break;
+        }
 
         case ir::Opcode::SetList: {
             // SETLIST A B C AUX: table R[A], values start at R[B],
@@ -875,9 +1381,40 @@ static bool buildStraightLine(FunctionContext& ctx,
                         std::make_shared<ast::NumberExpr>(numericIndex),
                         regs.getRead(sourceReg, out), numericIndex == arrayCount + 1});
                 }
+            } else if (insn.c == 0) {
+                // Open SETLIST consumes the complete result tuple produced by
+                // the immediately preceding CALL/GETVARARGS. In a still-
+                // foldable table constructor, Lua's final-field expansion
+                // exactly represents that tuple without guessing its arity.
+                if (regs.hasOpenResult() && regs.openResultReg() == insn.b &&
+                    table && table->kind == ast::ExprKind::Table &&
+                    std::static_pointer_cast<ast::TableExpr>(table)->foldable) {
+                    auto literal = std::static_pointer_cast<ast::TableExpr>(table);
+                    auto tail = regs.getRead(insn.b, out);
+                    const bool expands = tail && (
+                        (tail->kind == ast::ExprKind::Call &&
+                         std::static_pointer_cast<ast::CallExpr>(tail)->multret) ||
+                        (tail->kind == ast::ExprKind::MethodCall &&
+                         std::static_pointer_cast<ast::MethodCallExpr>(tail)->multret) ||
+                        tail->kind == ast::ExprKind::Vararg);
+                    if (expands) {
+                        const auto numericIndex = static_cast<std::uint32_t>(insn.aux) + 1;
+                        const auto arrayCount = static_cast<std::uint32_t>(std::count_if(
+                            literal->fields.begin(), literal->fields.end(),
+                            [](const ast::TableExpr::Field& field) { return field.arrayLike; }));
+                        literal->fields.push_back({
+                            std::make_shared<ast::NumberExpr>(numericIndex),
+                            std::move(tail), numericIndex == arrayCount + 1});
+                    } else if (ctx.diagnostics) {
+                        ctx.diagnostics->warning("IL5013",
+                            "Open SETLIST result was not a multret expression; table mutation was not folded");
+                    }
+                } else if (ctx.diagnostics) {
+                    ctx.diagnostics->warning("IL5014",
+                        "Open SETLIST targets a non-foldable table or has no matching open-result producer; mutation could not be represented exactly");
+                }
+                regs.clearOpenResult();
             }
-            // C == 0 denotes an open-ended/multi-return range. Its exact
-            // runtime arity cannot be recovered from this instruction alone.
             break;
         }
 
@@ -958,6 +1495,7 @@ bool reconstructModule(const ir::Module& module,
                        std::vector<std::shared_ptr<ast::FunctionExpr>>& outFunctions);
 
 ast::Block buildFunctionStraightLine(FunctionContext& ctx) {
+    inferSemanticRegisterNames(ctx);
     ast::Block out;
     out.reserve(ctx.irFn->instructions.size());
     RegisterState regs(ctx.naming, ctx.irFn->maxStackSize);

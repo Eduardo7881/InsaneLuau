@@ -259,6 +259,14 @@ void testFastCallDiamond() {
     // The fallback CALL block falls through to the merge.
     IL_CHECK(std::find(slow->successors.begin(), slow->successors.end(),
                        merge->id) != slow->successors.end());
+    IL_CHECK(cfa.fastCalls.size() == 1);
+    if (!cfa.fastCalls.empty()) {
+        IL_CHECK(cfa.fastCalls.front().instructionIndex == 0);
+        IL_CHECK(cfa.fastCalls.front().slowPathBlock == slow->id);
+        IL_CHECK(cfa.fastCalls.front().mergeBlock == merge->id);
+        IL_CHECK(cfa.fastCalls.front().hasFallbackCall);
+        IL_CHECK(cfa.fastCalls.front().fallbackCallInstruction == 1);
+    }
 }
 
 void testFastCallWithAuxUsesInstructionSizeForSlowPath() {
@@ -285,6 +293,36 @@ void testFastCallWithAuxUsesInstructionSizeForSlowPath() {
                            auxSlowPath->id) != fast->successors.end());
         IL_CHECK(std::find(fast->successors.begin(), fast->successors.end(),
                            merge->id) != fast->successors.end());
+    }
+    IL_CHECK(cfa.fastCalls.size() == 1);
+    if (!cfa.fastCalls.empty()) {
+        IL_CHECK(cfa.fastCalls.front().slowPathBlock == auxSlowPath->id);
+        IL_CHECK(cfa.fastCalls.front().fallbackCallInstruction == 1);
+        IL_CHECK(cfa.fastCalls.front().hasFallbackCall);
+        IL_CHECK(cfa.fastCalls.front().builtinFunction == 0);
+        IL_CHECK(cfa.fastCalls.front().fallbackSetupInstructions.empty());
+    }
+}
+
+void testFastCallRecordsFallbackSetupSequence() {
+    auto fn = makeFunction({
+        I(Opcode::FastCall2, 0, 2, 7, 0, 2),
+        I(Opcode::Move,      2, 1, 2, 1),
+        I(Opcode::Call,      3, 1, 0, 3, 2),
+        I(Opcode::Return,    4, 1, 0, 1),
+    });
+    insaneluau::Diagnostics diag;
+    insaneluau::ir::ControlFlowAnalysis cfa;
+    IL_CHECK(insaneluau::ir::analyzeControlFlow(fn, cfa, diag));
+    IL_CHECK(cfa.fastCalls.size() == 1);
+    if (!cfa.fastCalls.empty()) {
+        const auto& site = cfa.fastCalls.front();
+        IL_CHECK(site.builtinFunction == 7);
+        IL_CHECK(site.hasFallbackCall);
+        IL_CHECK(site.fallbackCallInstruction == 2);
+        IL_CHECK(site.fallbackSetupInstructions.size() == 1);
+        if (!site.fallbackSetupInstructions.empty())
+            IL_CHECK(site.fallbackSetupInstructions.front() == 1);
     }
 }
 
@@ -394,6 +432,7 @@ int main() {
     testFastCallDiamond();
     testFastCallWithAuxUsesInstructionSizeForSlowPath();
     testLoadBSkipIsNotABranch();
+    testFastCallRecordsFallbackSetupSequence();
 
 #ifdef INSANELUAU_FIXTURE_DIR
     testControlFlowFixtureHasNoLoops();

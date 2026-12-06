@@ -6,8 +6,12 @@
 #include <cctype>
 #include <cstdint>
 #include <iomanip>
+#include <cinttypes>
+#include <algorithm>
 #include <limits>
+#include <ostream>
 #include <sstream>
+#include <streambuf>
 #include <string>
 #include <system_error>
 
@@ -38,6 +42,19 @@ int precedence(const ast::BinaryExpr& b) {
     return 9;
 }
 
+int precedence(const ast::ExprPtr& expression) {
+    if (!expression) return 9;
+    if (expression->kind == ast::ExprKind::Binary)
+        return precedence(static_cast<const ast::BinaryExpr&>(*expression));
+    if (expression->kind == ast::ExprKind::Unary)
+        return 7; // exponentiation binds more tightly than unary operators
+    return 9;
+}
+
+bool isRightAssociative(ast::BinOp op) {
+    return op == ast::BinOp::Concat || op == ast::BinOp::Pow;
+}
+
 const char* binOpString(ast::BinOp op) {
     switch (op) {
     case ast::BinOp::Add: return "+";
@@ -60,11 +77,11 @@ const char* binOpString(ast::BinOp op) {
     return "?";
 }
 
-std::string escapeString(const std::string& s) {
-    std::ostringstream os;
-    os << '"';
-    for (unsigned char c : s) {
-        switch (c) {
+void emitEscapedString(std::ostream& os, const std::string& value) {
+    os.put('"');
+    for (unsigned char character : value) {
+        if (!os) return;
+        switch (character) {
         case '\\': os << "\\\\"; break;
         case '"':  os << "\\\""; break;
         case '\n': os << "\\n"; break;
@@ -75,16 +92,18 @@ std::string escapeString(const std::string& s) {
         case '\f': os << "\\f"; break;
         case '\v': os << "\\v"; break;
         default:
-            if (c < 32 || c == 127) {
-                os << '\\' << std::setw(3) << std::setfill('0')
-                   << static_cast<unsigned int>(c) << std::setfill(' ');
+            if (character < 32 || character == 127) {
+                os.put('\\');
+                os.put(static_cast<char>('0' + character / 100));
+                os.put(static_cast<char>('0' + (character / 10) % 10));
+                os.put(static_cast<char>('0' + character % 10));
             } else {
-                os << static_cast<char>(c);
+                os.put(static_cast<char>(character));
             }
+            break;
         }
     }
-    os << '"';
-    return os.str();
+    if (os) os.put('"');
 }
 
 bool isIdentifier(const std::string& value) {
@@ -96,7 +115,8 @@ bool isIdentifier(const std::string& value) {
     static const char* reserved[] = {
         "and", "break", "do", "else", "elseif", "end", "false", "for",
         "function", "if", "in", "local", "nil", "not", "or", "repeat",
-        "return", "then", "true", "until", "while", "continue"
+        "return", "then", "true", "until", "while", "continue",
+        "type", "export", "typeof"
     };
     for (const char* word : reserved) if (value == word) return false;
     return true;
@@ -104,7 +124,7 @@ bool isIdentifier(const std::string& value) {
 
 std::string formatNumber(double v) {
     if (std::isnan(v))       return "0/0";
-    if (std::isinf(v))       return v < 0 ? "-math.huge" : "math.huge";
+    if (std::isinf(v))       return v < 0 ? "-1/0" : "1/0";
     if (v == 0.0)            return std::signbit(v) ? "-0" : "0";
 
     // Keep integer literals compact, but check the range before converting
@@ -128,11 +148,13 @@ std::string formatNumber(double v) {
     return os.str();
 }
 
-void emitExpr(std::ostringstream& os, const ast::ExprPtr& e,
+void emitExpr(std::ostream& os, const ast::ExprPtr& e,
               int parentPrec = 0, int indent = 0);
 
-void emitBlock(std::ostringstream& os, const ast::Block& block, int indent) {
+void emitBlock(std::ostream& os, const ast::Block& block, int indent) {
     for (const auto& st : block) {
+        if (!os) return;
+        if (!st) continue;
         const std::string pad(static_cast<std::size_t>(indent) * 4, ' ');
         if (st->kind == ast::StmtKind::Label) {
             const auto& l = static_cast<const ast::LabelStmt&>(*st);
@@ -143,13 +165,13 @@ void emitBlock(std::ostringstream& os, const ast::Block& block, int indent) {
         case ast::StmtKind::LocalAssign: {
             const auto& la = static_cast<const ast::LocalAssignStmt&>(*st);
             os << pad << "local ";
-            for (std::size_t i = 0; i < la.names.size(); ++i) {
+            for (std::size_t i = 0; i < la.names.size() && os; ++i) {
                 if (i) os << ", ";
                 os << la.names[i];
             }
             if (!la.values.empty()) {
                 os << " = ";
-                for (std::size_t i = 0; i < la.values.size(); ++i) {
+                for (std::size_t i = 0; i < la.values.size() && os; ++i) {
                     if (i) os << ", ";
                     emitExpr(os, la.values[i], 0, indent);
                 }
@@ -159,12 +181,12 @@ void emitBlock(std::ostringstream& os, const ast::Block& block, int indent) {
         }
         case ast::StmtKind::Assign: {
             const auto& a = static_cast<const ast::AssignStmt&>(*st);
-            for (std::size_t i = 0; i < a.targets.size(); ++i) {
+            for (std::size_t i = 0; i < a.targets.size() && os; ++i) {
                 if (i) os << ", ";
                 emitExpr(os, a.targets[i], 0, indent);
             }
             os << " = ";
-            for (std::size_t i = 0; i < a.values.size(); ++i) {
+            for (std::size_t i = 0; i < a.values.size() && os; ++i) {
                 if (i) os << ", ";
                 emitExpr(os, a.values[i], 0, indent);
             }
@@ -183,7 +205,7 @@ void emitBlock(std::ostringstream& os, const ast::Block& block, int indent) {
             os << pad << "return";
             if (!r.values.empty()) {
                 os << " ";
-                for (std::size_t i = 0; i < r.values.size(); ++i) {
+                for (std::size_t i = 0; i < r.values.size() && os; ++i) {
                     if (i) os << ", ";
                     emitExpr(os, r.values[i], 0, indent);
                 }
@@ -241,12 +263,12 @@ void emitBlock(std::ostringstream& os, const ast::Block& block, int indent) {
         case ast::StmtKind::GenericFor: {
             const auto& f = static_cast<const ast::GenericForStmt&>(*st);
             os << pad << "for ";
-            for (std::size_t i = 0; i < f.vars.size(); ++i) {
+            for (std::size_t i = 0; i < f.vars.size() && os; ++i) {
                 if (i) os << ", ";
                 os << f.vars[i];
             }
             os << " in ";
-            for (std::size_t i = 0; i < f.exprs.size(); ++i) {
+            for (std::size_t i = 0; i < f.exprs.size() && os; ++i) {
                 if (i) os << ", ";
                 emitExpr(os, f.exprs[i], 0, indent);
             }
@@ -280,7 +302,7 @@ void emitBlock(std::ostringstream& os, const ast::Block& block, int indent) {
             if (!f.name.empty()) os << f.name;
             os << "(";
             if (f.fn) {
-                for (std::size_t i = 0; i < f.fn->params.size(); ++i) {
+                for (std::size_t i = 0; i < f.fn->params.size() && os; ++i) {
                     if (i) os << ", ";
                     os << f.fn->params[i];
                 }
@@ -300,15 +322,90 @@ void emitBlock(std::ostringstream& os, const ast::Block& block, int indent) {
     }
 }
 
-void emitExpr(std::ostringstream& os, const ast::ExprPtr& e,
+void emitTableField(std::ostream& os, const ast::TableExpr::Field& field,
+                    int indent) {
+    if (!field.arrayLike && field.key) {
+        if (field.key->kind == ast::ExprKind::String &&
+            isIdentifier(static_cast<const ast::StringExpr&>(*field.key).value)) {
+            os << static_cast<const ast::StringExpr&>(*field.key).value << " = ";
+        } else {
+            os << '[';
+            emitExpr(os, field.key, 0, indent);
+            os << "] = ";
+        }
+    }
+    emitExpr(os, field.value, 0, indent);
+}
+
+bool preferMultilineTable(const ast::TableExpr& table) {
+    if (table.fields.size() > 2) return true;
+    for (const auto& field : table.fields) {
+        if (!field.value) continue;
+        if (field.value->kind == ast::ExprKind::Table ||
+            field.value->kind == ast::ExprKind::Function) {
+            return true;
+        }
+        if (field.value->kind == ast::ExprKind::String &&
+            static_cast<const ast::StringExpr&>(*field.value).value.size() > 64) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void emitExpr(std::ostream& os, const ast::ExprPtr& e,
               int parentPrec, int indent) {
+    if (!os) return;
     if (!e) { os << "nil"; return; }
     switch (e->kind) {
-    case ast::ExprKind::Nil:    os << "nil"; break;
-    case ast::ExprKind::Bool:   os << (static_cast<const ast::BoolExpr&>(*e).value ? "true" : "false"); break;
-    case ast::ExprKind::Number: os << formatNumber(static_cast<const ast::NumberExpr&>(*e).value); break;
-    case ast::ExprKind::String: os << escapeString(static_cast<const ast::StringExpr&>(*e).value); break;
-    case ast::ExprKind::Vararg: os << "..."; break;
+    case ast::ExprKind::Nil: {
+        const bool paren = parentPrec >= 9;
+        if (paren) os.put('(');
+        os << "nil";
+        if (paren) os.put(')');
+        break;
+    }
+    case ast::ExprKind::Bool: {
+        const bool paren = parentPrec >= 9;
+        if (paren) os.put('(');
+        os << (static_cast<const ast::BoolExpr&>(*e).value ? "true" : "false");
+        if (paren) os.put(')');
+        break;
+    }
+    case ast::ExprKind::Number: {
+        const double value = static_cast<const ast::NumberExpr&>(*e).value;
+        // Negative literals are unary expressions, while NaN is emitted as
+        // the expression 0/0. Account for those precedences when nested.
+        const int numberPrec = (std::isnan(value) || std::isinf(value))
+            ? 6 : (std::signbit(value) ? 7 : 9);
+        const bool paren = numberPrec < parentPrec;
+        if (paren) os.put('(');
+        os << formatNumber(value);
+        if (paren) os.put(')');
+        break;
+    }
+    case ast::ExprKind::Integer: {
+        const std::int64_t value = static_cast<const ast::IntegerExpr&>(*e).value;
+        const bool paren = value < 0 && parentPrec > 7;
+        if (paren) os.put('(');
+        os << value;
+        if (paren) os.put(')');
+        break;
+    }
+    case ast::ExprKind::String: {
+        const bool paren = parentPrec >= 9;
+        if (paren) os.put('(');
+        emitEscapedString(os, static_cast<const ast::StringExpr&>(*e).value);
+        if (paren && os) os.put(')');
+        break;
+    }
+    case ast::ExprKind::Vararg: {
+        const bool paren = parentPrec >= 9;
+        if (paren) os.put('(');
+        os << "...";
+        if (paren) os.put(')');
+        break;
+    }
     case ast::ExprKind::Local:  os << static_cast<const ast::LocalExpr&>(*e).name; break;
     case ast::ExprKind::Upvalue:os << static_cast<const ast::UpvalueExpr&>(*e).name; break;
     case ast::ExprKind::Global: os << static_cast<const ast::GlobalExpr&>(*e).name; break;
@@ -331,7 +428,7 @@ void emitExpr(std::ostringstream& os, const ast::ExprPtr& e,
         const auto& c = static_cast<const ast::CallExpr&>(*e);
         emitExpr(os, c.callee, 9, indent);
         os << '(';
-        for (std::size_t i = 0; i < c.args.size(); ++i) {
+        for (std::size_t i = 0; i < c.args.size() && os; ++i) {
             if (i) os << ", ";
             emitExpr(os, c.args[i], 0, indent);
         }
@@ -342,7 +439,7 @@ void emitExpr(std::ostringstream& os, const ast::ExprPtr& e,
         const auto& m = static_cast<const ast::MethodCallExpr&>(*e);
         emitExpr(os, m.self, 9, indent);
         os << ':' << m.method << '(';
-        for (std::size_t i = 0; i < m.args.size(); ++i) {
+        for (std::size_t i = 0; i < m.args.size() && os; ++i) {
             if (i) os << ", ";
             emitExpr(os, m.args[i], 0, indent);
         }
@@ -352,41 +449,66 @@ void emitExpr(std::ostringstream& os, const ast::ExprPtr& e,
     case ast::ExprKind::Binary: {
         const auto& b = static_cast<const ast::BinaryExpr&>(*e);
         const int prec = precedence(b);
+        const bool rightAssociative = isRightAssociative(b.op);
         const bool paren = prec < parentPrec;
         if (paren) os << '(';
-        emitExpr(os, b.lhs, prec, indent);
+        // Luau follows Lua's precedence table. Most binary operators are
+        // left-associative, while concatenation and exponentiation are
+        // right-associative. Preserve the AST's exact grouping on both sides.
+        emitExpr(os, b.lhs, prec + (rightAssociative ? 1 : 0), indent);
         os << ' ' << binOpString(b.op) << ' ';
-        emitExpr(os, b.rhs, prec + 1, indent);
+        emitExpr(os, b.rhs, prec + (rightAssociative ? 0 : 1), indent);
         if (paren) os << ')';
         break;
     }
     case ast::ExprKind::Unary: {
         const auto& u = static_cast<const ast::UnaryExpr&>(*e);
-        if (u.op == ast::UnOp::Not) os << "not ";
-        else if (u.op == ast::UnOp::Neg) os << '-';
-        else if (u.op == ast::UnOp::Len) os << '#';
-        emitExpr(os, u.operand, 9, indent);
+        const bool paren = precedence(e) < parentPrec;
+        if (paren) os << '(';
+        if (u.op == ast::UnOp::Not) {
+            os << "not ";
+        } else if (u.op == ast::UnOp::Neg) {
+            os << '-';
+            // Avoid creating the '--' comment token for nested unary minus.
+            const bool negativeNumber = u.operand &&
+                u.operand->kind == ast::ExprKind::Number &&
+                std::signbit(static_cast<const ast::NumberExpr&>(*u.operand).value);
+            const bool nestedNegation = u.operand &&
+                u.operand->kind == ast::ExprKind::Unary &&
+                static_cast<const ast::UnaryExpr&>(*u.operand).op == ast::UnOp::Neg;
+            if (negativeNumber || nestedNegation) os << ' ';
+        } else if (u.op == ast::UnOp::Len) {
+            os << '#';
+        }
+        emitExpr(os, u.operand, 7, indent);
+        if (paren) os << ')';
         break;
     }
     case ast::ExprKind::Table: {
         const auto& t = static_cast<const ast::TableExpr&>(*e);
-        os << '{';
-        for (std::size_t i = 0; i < t.fields.size(); ++i) {
-            if (i) os << ", ";
-            const auto& field = t.fields[i];
-            if (!field.arrayLike && field.key) {
-                if (field.key->kind == ast::ExprKind::String &&
-                    isIdentifier(static_cast<const ast::StringExpr&>(*field.key).value)) {
-                    os << static_cast<const ast::StringExpr&>(*field.key).value << " = ";
-                } else {
-                    os << '[';
-                    emitExpr(os, field.key, 0, indent);
-                    os << "] = ";
-                }
+        const bool paren = parentPrec >= 9;
+        const bool multiline = preferMultilineTable(t);
+        if (paren) os.put('(');
+        if (multiline) {
+            const std::string fieldPad(static_cast<std::size_t>(indent + 1) * 4, ' ');
+            const std::string closingPad(static_cast<std::size_t>(indent) * 4, ' ');
+            os << "{\n";
+            for (std::size_t i = 0; i < t.fields.size() && os; ++i) {
+                os << fieldPad;
+                emitTableField(os, t.fields[i], indent + 1);
+                if (i + 1 < t.fields.size()) os.put(',');
+                os.put('\n');
             }
-            emitExpr(os, field.value, 0, indent);
+            os << closingPad << '}';
+        } else {
+            os.put('{');
+            for (std::size_t i = 0; i < t.fields.size() && os; ++i) {
+                if (i) os << ", ";
+                emitTableField(os, t.fields[i], indent);
+            }
+            os.put('}');
         }
-        os << '}';
+        if (paren && os) os.put(')');
         break;
     }
     case ast::ExprKind::Function: {
@@ -395,7 +517,7 @@ void emitExpr(std::ostringstream& os, const ast::ExprPtr& e,
         const std::string pad(static_cast<std::size_t>(indent) * 4, ' ');
         if (needsParens) os << '(';
         os << "function(";
-        for (std::size_t i = 0; i < f.params.size(); ++i) {
+        for (std::size_t i = 0; i < f.params.size() && os; ++i) {
             if (i) os << ", ";
             os << f.params[i];
         }
@@ -411,10 +533,58 @@ void emitExpr(std::ostringstream& os, const ast::ExprPtr& e,
 
 } // namespace
 
-std::string emitLuau(const ast::Block& main) {
-    std::ostringstream os;
+namespace {
+
+class BoundedStringBuffer final : public std::streambuf {
+public:
+    explicit BoundedStringBuffer(std::size_t limit) : limit_(limit) {}
+
+    const std::string& value() const noexcept { return value_; }
+    bool exceeded() const noexcept { return exceeded_; }
+
+protected:
+    std::streamsize xsputn(const char* data, std::streamsize count) override {
+        if (count <= 0) return 0;
+        const auto requested = static_cast<std::size_t>(count);
+        const std::size_t available = limit_ > value_.size()
+            ? limit_ - value_.size() : 0;
+        const std::size_t accepted = std::min(requested, available);
+        if (accepted != 0) value_.append(data, accepted);
+        if (accepted != requested) exceeded_ = true;
+        return static_cast<std::streamsize>(accepted);
+    }
+
+    int_type overflow(int_type ch) override {
+        if (traits_type::eq_int_type(ch, traits_type::eof()))
+            return traits_type::not_eof(ch);
+        if (value_.size() >= limit_) {
+            exceeded_ = true;
+            return traits_type::eof();
+        }
+        value_.push_back(traits_type::to_char_type(ch));
+        return ch;
+    }
+
+private:
+    std::size_t limit_;
+    std::string value_;
+    bool exceeded_ = false;
+};
+
+} // namespace
+
+std::string emitLuau(const ast::Block& main, std::size_t maxBytes,
+                     bool& exceeded) {
+    BoundedStringBuffer buffer(maxBytes);
+    std::ostream os(&buffer);
     emitBlock(os, main, 0);
-    return os.str();
+    exceeded = buffer.exceeded();
+    return buffer.value();
+}
+
+std::string emitLuau(const ast::Block& main) {
+    bool exceeded = false;
+    return emitLuau(main, std::numeric_limits<std::size_t>::max(), exceeded);
 }
 
 } // namespace output

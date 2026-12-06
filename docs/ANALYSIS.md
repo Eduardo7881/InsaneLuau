@@ -54,8 +54,13 @@ iteration is required. The common register layouts are:
 - Generic loop: `[generator, state, index, variables...]`.
 
 The structurer uses these layouts to generate a best-effort `for` header.
-The initial expressions and unusual bytecode patterns may still require
-manual review; see [Known limitations](LIMITATIONS.md).
+Natural loops are recursively inserted into their parent loop bodies, so nested
+loops can remain nested instead of being flattened into a list of blocks. For
+while-style loops, instructions in the condition/header block are emitted in
+bytecode order inside `while true`, followed by an exit guard. This preserves
+header-side effects that must run on every iteration. Latch instructions are
+also retained for `repeat` and loop bodies. Unusual CFG shapes and loop layouts
+still require manual review; see [Known limitations](LIMITATIONS.md).
 
 ### `FASTCALL`
 
@@ -72,9 +77,11 @@ should be reviewed.
 
 Natural loops are identified from back edges whose headers dominate their
 latches. The analysis reports irreducible functions with warning `IL4006`.
-The current fallback for an irreducible function is not a semantics-preserving
-state-machine reconstruction; it is a best-effort linear representation.
-Do not assume that output for an irreducible CFG is behaviorally equivalent.
+For a restricted safe subset, the structurer emits a block-state dispatcher.
+It requires SSA to show no path-dependent phi uses and excludes bytecode whose
+expression representation could defer calls, metamethod operations, closures,
+or VM for-loop state. When these checks fail, reconstruction remains linear;
+that fallback is not guaranteed to preserve behavior.
 
 ## Diagnostics
 

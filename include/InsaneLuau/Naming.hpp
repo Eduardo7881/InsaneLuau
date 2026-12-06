@@ -31,7 +31,8 @@ public:
     std::string suggestForParameter(std::uint32_t reg);
 
     // Suggest a name for an upvalue.
-    std::string suggestForUpvalue(std::uint32_t index);
+    std::string suggestForUpvalue(std::uint32_t index,
+                                  const std::string& hint = {});
 
     // Suggest a loop variable name (numeric for).
     std::string suggestForLoopIndex();

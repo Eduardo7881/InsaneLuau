@@ -5,9 +5,13 @@
 #include <sstream>
 #include <string>
 
-namespace insaneluau { namespace output { std::string emitLuau(const ast::Block&); } }
+namespace insaneluau { namespace output {
+std::string emitLuau(const ast::Block&);
+std::string emitLuau(const ast::Block&, std::size_t, bool&);
+} }
 
 namespace {
+using insaneluau::output::emitLuau;
 int failures = 0;
 #define CHECK(c) do { if (!(c)) { std::cerr << "FAIL " << __LINE__ << "\n"; ++failures; } } while (0)
 
@@ -134,6 +138,133 @@ void testNestedFunctionExpressionFormatting() {
     CHECK(out.find("    end\nend") != std::string::npos);
 }
 
+
+void testRightAssociativeOperatorsKeepGrouping() {
+    using namespace insaneluau::ast;
+    const auto a = std::make_shared<LocalExpr>("a");
+    const auto b = std::make_shared<LocalExpr>("b");
+    const auto c = std::make_shared<LocalExpr>("c");
+
+    auto leftConcat = std::make_shared<BinaryExpr>(
+        BinOp::Concat, std::make_shared<BinaryExpr>(BinOp::Concat, a, b), c);
+    auto rightPower = std::make_shared<BinaryExpr>(
+        BinOp::Pow, a, std::make_shared<BinaryExpr>(BinOp::Pow, b, c));
+    auto leftPower = std::make_shared<BinaryExpr>(
+        BinOp::Pow, std::make_shared<BinaryExpr>(BinOp::Pow, a, b), c);
+
+    auto makePrint = [](ExprPtr value) {
+        auto statement = std::make_shared<CallStmt>();
+        statement->call = std::make_shared<CallExpr>(
+            std::make_shared<GlobalExpr>("print"), std::vector<ExprPtr>{value});
+        return statement;
+    };
+
+    const std::string concatSource = emitLuau({makePrint(leftConcat)});
+    const std::string rightPowerSource = emitLuau({makePrint(rightPower)});
+    const std::string leftPowerSource = emitLuau({makePrint(leftPower)});
+    CHECK(concatSource.find("(a .. b) .. c") != std::string::npos);
+    CHECK(rightPowerSource.find("a ^ b ^ c") != std::string::npos);
+    CHECK(leftPowerSource.find("(a ^ b) ^ c") != std::string::npos);
+}
+
+void testUnaryAndExponentPrecedence() {
+    using namespace insaneluau::ast;
+    auto negativeA = std::make_shared<UnaryExpr>(
+        UnOp::Neg, std::make_shared<LocalExpr>("a"));
+    auto power = std::make_shared<BinaryExpr>(
+        BinOp::Pow, negativeA, std::make_shared<LocalExpr>("b"));
+    auto negatedPower = std::make_shared<UnaryExpr>(
+        UnOp::Neg, std::make_shared<BinaryExpr>(
+            BinOp::Pow, std::make_shared<LocalExpr>("a"),
+            std::make_shared<LocalExpr>("b")));
+    auto nestedNegativeNumber = std::make_shared<UnaryExpr>(
+        UnOp::Neg, std::make_shared<NumberExpr>(-1.0));
+
+    auto makePrint = [](ExprPtr value) {
+        auto statement = std::make_shared<CallStmt>();
+        statement->call = std::make_shared<CallExpr>(
+            std::make_shared<GlobalExpr>("print"), std::vector<ExprPtr>{value});
+        return statement;
+    };
+
+    const auto source = emitLuau({
+        makePrint(power), makePrint(negatedPower), makePrint(nestedNegativeNumber)});
+    CHECK(source.find("print((-a) ^ b)") != std::string::npos);
+    CHECK(source.find("print(-a ^ b)") != std::string::npos);
+    CHECK(source.find("print(- -1)") != std::string::npos);
+    CHECK(source.find("--1") == std::string::npos);
+}
+
+void testLuauReservedPropertyNamesUseBracketSyntax() {
+    using namespace insaneluau::ast;
+    auto call = std::make_shared<CallStmt>();
+    call->call = std::make_shared<CallExpr>(
+        std::make_shared<GlobalExpr>("print"),
+        std::vector<ExprPtr>{
+            std::make_shared<IndexExpr>(std::make_shared<LocalExpr>("item"),
+                                        std::make_shared<StringExpr>("type")),
+            std::make_shared<IndexExpr>(std::make_shared<LocalExpr>("item"),
+                                        std::make_shared<StringExpr>("Name"))});
+    const std::string source = emitLuau({call});
+    CHECK(source.find("item[\"type\"]") != std::string::npos);
+    CHECK(source.find("item.Name") != std::string::npos);
+}
+
+
+void testNegativeNumberAndLiteralPostfixParentheses() {
+    using namespace insaneluau::ast;
+    auto negativePower = std::make_shared<BinaryExpr>(
+        BinOp::Pow, std::make_shared<NumberExpr>(-1.0),
+        std::make_shared<NumberExpr>(2.0));
+    auto tableIndex = std::make_shared<IndexExpr>(
+        std::make_shared<TableExpr>(), std::make_shared<NumberExpr>(1.0));
+    auto makePrint = [](ExprPtr value) {
+        auto statement = std::make_shared<CallStmt>();
+        statement->call = std::make_shared<CallExpr>(
+            std::make_shared<GlobalExpr>("print"), std::vector<ExprPtr>{value});
+        return statement;
+    };
+    const std::string source = emitLuau({makePrint(negativePower), makePrint(tableIndex)});
+    CHECK(source.find("print((-1) ^ 2)") != std::string::npos);
+    CHECK(source.find("print(({})[1])") != std::string::npos);
+}
+
+
+void testLargeTablesUseReadableMultilineFormatting() {
+    using namespace insaneluau::ast;
+    auto table = std::make_shared<TableExpr>();
+    table->fields.push_back({
+        std::make_shared<StringExpr>("first"),
+        std::make_shared<NumberExpr>(1.0), false});
+    table->fields.push_back({
+        std::make_shared<StringExpr>("second"),
+        std::make_shared<NumberExpr>(2.0), false});
+    table->fields.push_back({
+        std::make_shared<StringExpr>("third"),
+        std::make_shared<NumberExpr>(3.0), false});
+    auto assignment = std::make_shared<LocalAssignStmt>();
+    assignment->names.push_back("items");
+    assignment->values.push_back(table);
+
+    const std::string source = emitLuau({assignment});
+    CHECK(source.find("local items = {\n") != std::string::npos);
+    CHECK(source.find("    first = 1,\n") != std::string::npos);
+    CHECK(source.find("    second = 2,\n") != std::string::npos);
+    CHECK(source.find("    third = 3\n}") != std::string::npos);
+}
+
+void testEmitterOutputLimit() {
+    using namespace insaneluau::ast;
+    auto call = std::make_shared<CallStmt>();
+    call->call = std::make_shared<CallExpr>(
+        std::make_shared<GlobalExpr>("print"),
+        std::vector<ExprPtr>{std::make_shared<StringExpr>("this source is too long")});
+    bool exceeded = false;
+    const std::string source = emitLuau({call}, 8, exceeded);
+    CHECK(exceeded);
+    CHECK(source.size() <= 8);
+}
+
 void testNamingSanitize() {
     using namespace insaneluau::naming;
     CHECK(isValidIdentifier("hello"));
@@ -156,6 +287,12 @@ int main() {
     testDecimalEscapesAreUnambiguous();
     testShortestFloatFormatting();
     testNestedFunctionExpressionFormatting();
+    testRightAssociativeOperatorsKeepGrouping();
+    testUnaryAndExponentPrecedence();
+    testLuauReservedPropertyNamesUseBracketSyntax();
+    testNegativeNumberAndLiteralPostfixParentheses();
+    testLargeTablesUseReadableMultilineFormatting();
+    testEmitterOutputLimit();
     testNamingSanitize();
     if (failures) { std::cerr << failures << " failures\n"; return 1; }
     std::cout << "All emitter tests passed\n";

@@ -14,12 +14,12 @@ struct Result {
     struct Stats {
         std::uint32_t prototypeCount        = 0;
         std::uint64_t instructionCount      = 0;
-        std::uint32_t decodedInstructionCount = 0;
-        std::uint32_t basicBlockCount = 0;
-        std::uint32_t naturalLoopCount = 0;
-        std::uint32_t unreachableBlockCount = 0;
-        std::uint32_t stringConstantCount   = 0;
-        std::uint32_t numericConstantCount  = 0;
+        std::uint64_t decodedInstructionCount = 0;
+        std::uint64_t basicBlockCount = 0;
+        std::uint64_t naturalLoopCount = 0;
+        std::uint64_t unreachableBlockCount = 0;
+        std::uint64_t stringConstantCount   = 0;
+        std::uint64_t numericConstantCount  = 0;
     };
 
     struct BytecodeVersionInfo {

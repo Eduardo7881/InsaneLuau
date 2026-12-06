@@ -10,7 +10,7 @@ namespace {
 int failures = 0;
 #define IL_CHECK(cond) do { if (!(cond)) { std::cerr << "FAIL " << __LINE__ << " : " #cond "\n"; ++failures; } } while (0)
 
-void dumpSourceIfMissing(const char* fixture, const std::string& source,
+[[maybe_unused]] void dumpSourceIfMissing(const char* fixture, const std::string& source,
                          const char* expected) {
     if (source.find(expected) != std::string::npos)
         return;
@@ -18,7 +18,7 @@ void dumpSourceIfMissing(const char* fixture, const std::string& source,
               << "':\n" << source << "\n";
 }
 
-void dumpLoopDiagnostics(const insaneluau::Result& result) {
+[[maybe_unused]] void dumpLoopDiagnostics(const insaneluau::Result& result) {
     if (!result.irModule || !result.analysis)
         return;
     for (std::size_t i = 0; i < result.irModule->functions.size(); ++i) {

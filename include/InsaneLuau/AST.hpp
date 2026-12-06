@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -15,7 +16,7 @@ using StmtPtr = std::shared_ptr<Stmt>;
 using Block   = std::vector<StmtPtr>;
 
 enum class ExprKind {
-    Nil, Bool, Number, String, Vararg, Local, Upvalue, Global,
+    Nil, Bool, Number, Integer, String, Vararg, Local, Upvalue, Global,
     Index, Call, MethodCall, Binary, Unary, Table, Function
 };
 
@@ -41,6 +42,7 @@ struct Expr {
 struct NilExpr    : Expr { NilExpr()    : Expr(ExprKind::Nil) {} };
 struct BoolExpr   : Expr { bool value;  BoolExpr(bool v)   : Expr(ExprKind::Bool),   value(v) {} };
 struct NumberExpr : Expr { double value; NumberExpr(double v) : Expr(ExprKind::Number), value(v) {} };
+struct IntegerExpr : Expr { std::int64_t value; IntegerExpr(std::int64_t v) : Expr(ExprKind::Integer), value(v) {} };
 struct StringExpr : Expr { std::string value; StringExpr(std::string v) : Expr(ExprKind::String), value(std::move(v)) {} };
 struct VarargExpr : Expr { VarargExpr() : Expr(ExprKind::Vararg) {} };
 struct LocalExpr  : Expr { std::string name; LocalExpr(std::string n) : Expr(ExprKind::Local), name(std::move(n)) {} };

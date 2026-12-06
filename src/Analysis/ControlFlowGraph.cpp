@@ -230,6 +230,49 @@ bool analyzeControlFlow(const Function& fn, ControlFlowAnalysis& out,
     if (!buildControlFlowGraph(fn, out.cfg, diagnostics)) return false;
 
     computeDominators(out.cfg, out.dominators);
+    if (!buildSsa(fn, out.cfg, out.dominators, out.ssa, diagnostics))
+        return false;
+
+    // FASTCALL opcodes are VM optimizations with a source-level fallback.
+    // Record the fallback CALL so reconstruction and diagnostics can verify
+    // that the ordinary semantics are represented exactly once.
+    for (std::uint32_t index = 0; index < fn.instructions.size(); ++index) {
+        const auto& instruction = fn.instructions[index];
+        if (classifyBranch(instruction) != BranchKind::FastCall) continue;
+        FastCallSite site;
+        site.instructionIndex = index;
+        site.builtinFunction = instruction.a;
+        site.block = instruction.pc < out.cfg.blockOfWord.size()
+            ? out.cfg.blockOfWord[instruction.pc] : kNoBlock;
+        const auto slowPc = static_cast<std::uint64_t>(instruction.pc) + instruction.size;
+        const auto mergePc = getJumpTarget(instruction);
+        if (slowPc < out.cfg.blockOfWord.size())
+            site.slowPathBlock = out.cfg.blockOfWord[static_cast<std::size_t>(slowPc)];
+        if (mergePc >= 0 && mergePc < static_cast<std::int64_t>(out.cfg.blockOfWord.size()))
+            site.mergeBlock = out.cfg.blockOfWord[static_cast<std::size_t>(mergePc)];
+
+        for (std::uint32_t candidate = index + 1; candidate < fn.instructions.size(); ++candidate) {
+            const auto& fallback = fn.instructions[candidate];
+            if (mergePc >= 0 && fallback.pc >= static_cast<std::uint64_t>(mergePc)) break;
+            if (fallback.opcode == Opcode::Call) {
+                site.fallbackCallInstruction = candidate;
+                site.hasFallbackCall = true;
+                break;
+            }
+            // The fallback sequence prepares the ordinary call (typically
+            // GETIMPORT/MOVE/GETUPVAL and argument moves). Retain it so later
+            // reconstruction can validate and emit only the source path.
+            site.fallbackSetupInstructions.push_back(candidate);
+            if (classifyBranch(fallback) == BranchKind::Return) break;
+        }
+        if (!site.hasFallbackCall) {
+            diagnostics.warning("IL4103",
+                "FASTCALL at word " + std::to_string(instruction.pc) +
+                " has no recognizable fallback CALL before its fast-path merge");
+        }
+        out.fastCalls.push_back(site);
+    }
+
     findNaturalLoops(out.cfg, out.dominators, out.loops);
 
     for (const auto& b : out.cfg.blocks)
@@ -244,8 +287,9 @@ bool analyzeControlFlow(const Function& fn, ControlFlowAnalysis& out,
     if (!out.cfg.reducible) {
         diagnostics.warning("IL4006",
             "Function #" + std::to_string(fn.id) +
-            " has irreducible control flow; structured reconstruction "
-            "will use the documented linear fallback");
+            " has irreducible control flow; reconstruction will attempt a "
+            "guarded block dispatcher and retain the conservative fallback "
+            "when register/lexical safety cannot be established");
     }
 
     return !diagnostics.hasErrors();
@@ -258,6 +302,73 @@ bool analyzeModule(const Module& module, ModuleAnalysis& out,
     for (const auto& fn : module.functions) {
         ControlFlowAnalysis cfa;
         if (!analyzeControlFlow(fn, cfa, diagnostics)) return false;
+
+        // NEWCLOSURE is immediately followed by one CAPTURE per child
+        // upvalue. Record the exact capture mode and source so reconstruction
+        // and future alias/lifetime passes do not have to rediscover it.
+        for (std::uint32_t index = 0; index < fn.instructions.size(); ++index) {
+            const auto& closure = fn.instructions[index];
+            if (closure.opcode != Opcode::NewClosure || closure.d < 0) continue;
+            ClosureSite site;
+            site.instructionIndex = index;
+            const auto childOrdinal = static_cast<std::uint32_t>(closure.d);
+            if (childOrdinal < fn.childFunctionIndices.size())
+                site.childFunctionIndex = fn.childFunctionIndices[childOrdinal];
+            else
+                site.childFunctionIndex = childOrdinal;
+
+            if (site.childFunctionIndex >= module.functions.size()) {
+                diagnostics.warning("IL4104",
+                    "NEWCLOSURE at word " + std::to_string(closure.pc) +
+                    " references an unknown child function; capture semantics cannot be verified");
+                cfa.closures.push_back(std::move(site));
+                continue;
+            }
+
+            site.expectedCaptureCount = module.functions[site.childFunctionIndex].numUpvalues;
+            for (std::uint32_t upvalue = 0; upvalue < site.expectedCaptureCount; ++upvalue) {
+                const auto captureIndex = index + 1u + upvalue;
+                if (captureIndex >= fn.instructions.size() ||
+                    fn.instructions[captureIndex].opcode != Opcode::Capture)
+                    break;
+                const auto& capture = fn.instructions[captureIndex];
+                ClosureCaptureInfo info;
+                info.instructionIndex = captureIndex;
+                info.upvalueIndex = upvalue;
+                info.sourceIndex = capture.b;
+                if (capture.a <= 2)
+                    info.kind = static_cast<CaptureKind>(capture.a);
+
+                if (info.kind == CaptureKind::Value ||
+                    info.kind == CaptureKind::Reference) {
+                    if (capture.b >= fn.maxStackSize) {
+                        diagnostics.warning("IL4105",
+                            "Closure capture at word " + std::to_string(capture.pc) +
+                            " references a register outside the function stack");
+                    } else if (captureIndex < cfa.ssa.instructions.size()) {
+                        for (const auto& use : cfa.ssa.instructions[captureIndex].uses)
+                            if (use.reg == capture.b) info.reachingSsaValue = use.value;
+                    }
+                } else if (info.kind == CaptureKind::Upvalue) {
+                    if (capture.b >= fn.numUpvalues)
+                        diagnostics.warning("IL4106",
+                            "UPVAL capture at word " + std::to_string(capture.pc) +
+                            " references an unavailable parent upvalue");
+                } else {
+                    diagnostics.warning("IL4107",
+                        "Closure capture at word " + std::to_string(capture.pc) +
+                        " uses an unknown capture mode");
+                }
+                site.captures.push_back(std::move(info));
+            }
+            site.complete = site.captures.size() == site.expectedCaptureCount;
+            if (!site.complete)
+                diagnostics.warning("IL4108",
+                    "NEWCLOSURE at word " + std::to_string(closure.pc) +
+                    " has an incomplete CAPTURE sequence; upvalue aliasing may not be reconstructed exactly");
+            cfa.closures.push_back(std::move(site));
+        }
+
         out.functions.push_back(std::move(cfa));
     }
     return true;

@@ -196,6 +196,21 @@ void testDebugLocalsMayOutnumberCodeWords() {
         bytes.data(), bytes.size(), {}, diagnostics, chunk));
 }
 
+
+void testBooleanConstantMustBeCanonical() {
+    // Minimal Luau v3 chunk with one Boolean constant encoded as 2.
+    const Bytes bytes{
+        0x03,       // bytecode version
+        0x00,       // string count
+        0x01,       // prototype count
+        0x00, 0x00, 0x00, 0x00, // function header
+        0x00,       // code size
+        0x01,       // constant count
+        0x01, 0x02  // Boolean tag, invalid value
+    };
+    IL_CHECK(firstCode(bytes) == "IL2054");
+}
+
 void testDeclaredStringTableMustFitBeforeReserve() {
     const Bytes bytes{0x03, 0x01}; // v3, one string entry, but no entry bytes.
     IL_CHECK(firstCode(bytes) == "IL2045");
@@ -294,6 +309,7 @@ int main() {
     testDeclaredCodeMustFitBeforeReserve();
     testDeclaredConstantsMustFitBeforeReserve();
     testTableTemplateConstantIndicesAreValidated();
+    testBooleanConstantMustBeCanonical();
     testDuplicateUserdataRemapsAreRejected();
     testDecompilerSurfacesParserErrors();
     testHugeInputRejectedByDecompiler();

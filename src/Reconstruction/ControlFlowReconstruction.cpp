@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace insaneluau {
@@ -244,6 +245,7 @@ struct Structurer {
                                      ? cfg.blockOfWord[static_cast<std::size_t>(target)]
                                      : kNoBlock;
         if (targetBlock == kNoBlock) return false;
+        out.condition = simplifyExpression(std::move(out.condition));
         out.thenBlock = targetBlock;
         out.elseBlock = (succ[0] == targetBlock) ? succ[1] : succ[0];
         return true;
@@ -265,6 +267,34 @@ struct Structurer {
     // ---------------------------------------------------------------------
     // Loop structuring
     // ---------------------------------------------------------------------
+    void appendLoopBodyBlocks(const ir::NaturalLoop& loop, ast::Block& out,
+                              bool skipHeader = false) {
+        const auto parentIndex = static_cast<std::uint32_t>(&loop - loops.data());
+        std::unordered_set<std::uint32_t> nestedBlocks;
+        for (const auto blockId : loop.blocks) {
+            if (nestedBlocks.count(blockId)) continue;
+            if (skipHeader && blockId == loop.header) continue;
+
+            const ir::NaturalLoop* child = nullptr;
+            for (const auto& candidate : loops) {
+                if (candidate.parent == parentIndex && candidate.header == blockId) {
+                    child = &candidate;
+                    break;
+                }
+            }
+            if (child) {
+                auto nested = structureLoop(*child);
+                out.insert(out.end(), nested.begin(), nested.end());
+                nestedBlocks.insert(child->blocks.begin(), child->blocks.end());
+                continue;
+            }
+
+            ast::Block part;
+            emitStraightLine(blockId, part);
+            out.insert(out.end(), part.begin(), part.end());
+        }
+    }
+
     ast::Block structureLoop(const ir::NaturalLoop& loop) {
         ast::Block body;
 
@@ -301,43 +331,59 @@ struct Structurer {
     }
 
     ast::Block structureWhile(const ir::NaturalLoop& loop) {
-        ast::Block body;
-        auto stmt = std::make_shared<ast::WhileStmt>();
+        ast::Block out;
+        auto statement = std::make_shared<ast::WhileStmt>();
+        statement->condition = std::make_shared<ast::BoolExpr>(true);
+
+        // A while-condition's basic block can contain real work (including
+        // locals and calls) before the branch. Emitting `while condition` can
+        // move that work after the first condition check; instead preserve the
+        // bytecode order with `while true`, then break on the exit edge.
         Branch branch;
         const bool hasCondition = decodeBranch(loop.header, branch);
-
         if (hasCondition) {
             const auto contains = [&](std::uint32_t id) {
                 return std::find(loop.blocks.begin(), loop.blocks.end(), id) != loop.blocks.end();
             };
             const bool thenInside = contains(branch.thenBlock);
             const bool elseInside = contains(branch.elseBlock);
-            if (thenInside && !elseInside) {
-                stmt->condition = branch.condition;
-            } else if (elseInside && !thenInside) {
-                stmt->condition = negate(branch.condition);
+
+            ast::Block headerStatements;
+            emitStraightLine(loop.header, headerStatements);
+            statement->body.insert(statement->body.end(),
+                                   headerStatements.begin(), headerStatements.end());
+
+            if (thenInside != elseInside) {
+                auto exitCheck = std::make_shared<ast::IfStmt>();
+                auto breakStatement = std::make_shared<ast::BreakStmt>();
+                // Branch::condition is true on the taken target edge.
+                // If the target is inside, false exits; otherwise true exits.
+                auto breakCondition = thenInside
+                    ? negate(branch.condition)
+                    : branch.condition;
+                breakCondition = simplifyExpression(std::move(breakCondition));
+                exitCheck->branches.emplace_back(
+                    std::move(breakCondition), ast::Block{breakStatement});
+                statement->body.push_back(exitCheck);
             } else {
-                // If the branch shape is ambiguous, retain an explicit true
-                // loop rather than inventing a potentially inverted condition.
-                stmt->condition = std::make_shared<ast::BoolExpr>(true);
+                // An ambiguous loop edge cannot safely be converted to a
+                // condition. Retain a diagnostic comment rather than invent
+                // a condition that changes the loop's behavior.
+                auto note = std::make_shared<ast::LabelStmt>();
+                note->text = "-- InsaneLuau: loop exit condition could not be structured";
+                statement->body.push_back(note);
+                if (ctx.diagnostics)
+                    ctx.diagnostics->warning("IL5011",
+                        "Ambiguous while-loop exit edge in function #" +
+                        std::to_string(ctx.fnIndex));
             }
+            appendLoopBodyBlocks(loop, statement->body, true);
         } else {
-            // Loops whose test is in an external preheader or whose bytecode
-            // is unconditional are represented as `while true`.
-            stmt->condition = std::make_shared<ast::BoolExpr>(true);
+            appendLoopBodyBlocks(loop, statement->body, false);
         }
 
-        for (auto blockId : loop.blocks) {
-            if (hasCondition && blockId == loop.header) continue;
-            if (std::find(loop.latches.begin(), loop.latches.end(), blockId) != loop.latches.end())
-                continue;
-            ast::Block part;
-            emitStraightLine(blockId, part);
-            for (const auto& statement : part) stmt->body.push_back(statement);
-        }
-
-        body.push_back(stmt);
-        return body;
+        out.push_back(statement);
+        return out;
     }
 
     ast::Block structureRepeat(const ir::NaturalLoop& loop, std::uint32_t latch) {
@@ -349,14 +395,12 @@ struct Structurer {
         // For repeat/until, the latch jumps to the header when true; the
         // loop repeats while the condition is false, so `until condition`
         // means "stop when true".
-        stmt->condition = br.invert ? br.condition : negate(br.condition);
+        stmt->condition = simplifyExpression(
+            br.invert ? br.condition : negate(br.condition));
 
-        for (auto b : loop.blocks) {
-            if (b == latch) continue;
-            ast::Block part;
-            emitStraightLine(b, part);
-            for (auto& s : part) stmt->body.push_back(s);
-        }
+        // The latch may contain assignments/calls before its conditional
+        // branch. Straight-line emission drops only the branch opcode itself.
+        appendLoopBodyBlocks(loop, stmt->body, false);
 
         body.push_back(stmt);
         return body;
@@ -425,11 +469,7 @@ struct Structurer {
 
         // buildFunctionBlockBodies has already removed the compiler-generated
         // index-to-variable MOVE, so emit the reconstructed source body intact.
-        for (const auto blockId : loop.blocks) {
-            ast::Block part;
-            emitStraightLine(blockId, part);
-            for (const auto& item : part) statement->body.push_back(item);
-        }
+        appendLoopBodyBlocks(loop, statement->body, false);
 
         out.push_back(statement);
         return out;
@@ -469,11 +509,7 @@ struct Structurer {
             statement->exprs.push_back(loopSetupRegister(setupValues, base + 2));
         }
 
-        for (const auto blockId : loop.blocks) {
-            ast::Block part;
-            emitStraightLine(blockId, part);
-            for (const auto& item : part) statement->body.push_back(item);
-        }
+        appendLoopBodyBlocks(loop, statement->body, false);
 
         out.push_back(statement);
         return out;
@@ -493,7 +529,8 @@ struct Structurer {
                                        : dom.postIdom[blockId];
 
         auto stmt = std::make_shared<ast::IfStmt>();
-        ast::ExprPtr cond = br.invert ? negate(br.condition) : br.condition;
+        ast::ExprPtr cond = simplifyExpression(
+            br.invert ? negate(br.condition) : br.condition);
 
         // Determine the then/else bodies based on where the branches go.
         auto structureBranch = [&](std::uint32_t start, std::uint32_t stop) -> ast::Block {
@@ -516,9 +553,7 @@ struct Structurer {
                                   ? kNoBlock : cfg.blocks[cur].successors[0];
                     }
                 } else {
-                    auto doStmt = std::make_shared<ast::DoStmt>();
-                    emitStraightLine(cur, doStmt->body);
-                    b.push_back(doStmt);
+                    emitStraightLine(cur, b);
                     if (isReturn(cur)) break;
                     const auto& succ = cfg.blocks[cur].successors;
                     cur = succ.empty() ? kNoBlock : succ[0];
@@ -541,6 +576,312 @@ struct Structurer {
         (void)stopBlock;
         (void)visited;
         return out;
+    }
+
+    bool expressionContainsFunction(const ast::ExprPtr& expression) const {
+        if (!expression) return false;
+        switch (expression->kind) {
+        case ast::ExprKind::Function:
+            return true;
+        case ast::ExprKind::Index: {
+            const auto& value = static_cast<const ast::IndexExpr&>(*expression);
+            return expressionContainsFunction(value.table) || expressionContainsFunction(value.key);
+        }
+        case ast::ExprKind::Call: {
+            const auto& value = static_cast<const ast::CallExpr&>(*expression);
+            if (expressionContainsFunction(value.callee)) return true;
+            for (const auto& arg : value.args)
+                if (expressionContainsFunction(arg)) return true;
+            return false;
+        }
+        case ast::ExprKind::MethodCall: {
+            const auto& value = static_cast<const ast::MethodCallExpr&>(*expression);
+            if (expressionContainsFunction(value.self)) return true;
+            for (const auto& arg : value.args)
+                if (expressionContainsFunction(arg)) return true;
+            return false;
+        }
+        case ast::ExprKind::Binary: {
+            const auto& value = static_cast<const ast::BinaryExpr&>(*expression);
+            return expressionContainsFunction(value.lhs) || expressionContainsFunction(value.rhs);
+        }
+        case ast::ExprKind::Unary:
+            return expressionContainsFunction(static_cast<const ast::UnaryExpr&>(*expression).operand);
+        case ast::ExprKind::Table: {
+            const auto& value = static_cast<const ast::TableExpr&>(*expression);
+            for (const auto& field : value.fields)
+                if (expressionContainsFunction(field.key) || expressionContainsFunction(field.value))
+                    return true;
+            return false;
+        }
+        default:
+            return false;
+        }
+    }
+
+    void collectGlobalNames(const ast::ExprPtr& expression,
+                            std::unordered_set<std::string>& names) const {
+        if (!expression) return;
+        switch (expression->kind) {
+        case ast::ExprKind::Global:
+            names.insert(static_cast<const ast::GlobalExpr&>(*expression).name);
+            break;
+        case ast::ExprKind::Index: {
+            const auto& value = static_cast<const ast::IndexExpr&>(*expression);
+            collectGlobalNames(value.table, names); collectGlobalNames(value.key, names);
+            break;
+        }
+        case ast::ExprKind::Call: {
+            const auto& value = static_cast<const ast::CallExpr&>(*expression);
+            collectGlobalNames(value.callee, names);
+            for (const auto& arg : value.args) collectGlobalNames(arg, names);
+            break;
+        }
+        case ast::ExprKind::MethodCall: {
+            const auto& value = static_cast<const ast::MethodCallExpr&>(*expression);
+            collectGlobalNames(value.self, names);
+            for (const auto& arg : value.args) collectGlobalNames(arg, names);
+            break;
+        }
+        case ast::ExprKind::Binary: {
+            const auto& value = static_cast<const ast::BinaryExpr&>(*expression);
+            collectGlobalNames(value.lhs, names); collectGlobalNames(value.rhs, names);
+            break;
+        }
+        case ast::ExprKind::Unary:
+            collectGlobalNames(static_cast<const ast::UnaryExpr&>(*expression).operand, names);
+            break;
+        case ast::ExprKind::Table: {
+            const auto& value = static_cast<const ast::TableExpr&>(*expression);
+            for (const auto& field : value.fields) {
+                collectGlobalNames(field.key, names); collectGlobalNames(field.value, names);
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
+    bool safeForIrreducibleDispatcher() const {
+        if (cfg.blocks.empty() || ctx.cfa->ssa.instructions.size() != fn.instructions.size())
+            return false;
+
+        // The block emitter currently carries register expressions in bytecode
+        // order. A dispatcher is safe only when every use observes exactly the
+        // same last textual definition as SSA, with no path-dependent phi value.
+        std::vector<std::uint32_t> lastDefinition(fn.maxStackSize, ir::kNoInstruction);
+        for (std::uint32_t index = 0; index < fn.instructions.size(); ++index) {
+            const auto& info = ctx.cfa->ssa.instructions[index];
+            for (const auto& use : info.uses) {
+                if (use.reg >= lastDefinition.size() || use.value >= ctx.cfa->ssa.values.size())
+                    return false;
+                const auto& value = ctx.cfa->ssa.values[use.value];
+                if (value.isPhi) return false;
+                if (value.isLiveIn) {
+                    if (lastDefinition[use.reg] != ir::kNoInstruction) return false;
+                } else if (value.definitionInstruction != lastDefinition[use.reg]) {
+                    return false;
+                }
+            }
+            for (const auto& definition : info.definitions) {
+                if (definition.reg < lastDefinition.size())
+                    lastDefinition[definition.reg] = index;
+            }
+        }
+
+        // Do not hoist closure/function locals: their lexical capture timing is
+        // observable. Also keep the fallback deliberately narrow around VM
+        // loop opcodes, whose hidden register state needs dedicated structuring.
+        for (const auto& instruction : fn.instructions) {
+            switch (instruction.opcode) {
+            case ir::Opcode::ForNPrep: case ir::Opcode::ForNLoop:
+            case ir::Opcode::ForGPrep: case ir::Opcode::ForGPrepInext:
+            case ir::Opcode::ForGPrepNext: case ir::Opcode::ForGLoop:
+            // These opcodes can defer an observable operation into an
+            // expression. A block dispatcher must not move or repeat that
+            // evaluation while register values are represented by expressions.
+            case ir::Opcode::Call: case ir::Opcode::NameCall:
+            case ir::Opcode::GetTable: case ir::Opcode::GetTableKs:
+            case ir::Opcode::GetTableN: case ir::Opcode::SetTable:
+            case ir::Opcode::SetTableKs: case ir::Opcode::SetTableN:
+            case ir::Opcode::Add: case ir::Opcode::Sub: case ir::Opcode::Mul:
+            case ir::Opcode::Div: case ir::Opcode::Mod: case ir::Opcode::Pow:
+            case ir::Opcode::IDiv: case ir::Opcode::AddK: case ir::Opcode::SubK:
+            case ir::Opcode::MulK: case ir::Opcode::DivK: case ir::Opcode::ModK:
+            case ir::Opcode::PowK: case ir::Opcode::IDivK:
+            case ir::Opcode::SubRk: case ir::Opcode::DivRk:
+            case ir::Opcode::NewClosure: case ir::Opcode::DupClosure:
+                return false;
+            default:
+                break;
+            }
+        }
+
+        std::unordered_set<std::string> declared;
+        std::unordered_set<std::string> globals;
+        for (const auto& block : cfg.blocks) {
+            if (!block.reachable || block.id >= blockBodies.size()) continue;
+            for (const auto& statement : blockBodies[block.id]) {
+                if (!statement) continue;
+                switch (statement->kind) {
+                case ast::StmtKind::LocalAssign: {
+                    const auto& assignment = static_cast<const ast::LocalAssignStmt&>(*statement);
+                    for (const auto& name : assignment.names)
+                        if (name.empty() || !declared.insert(name).second) return false;
+                    for (const auto& value : assignment.values) {
+                        if (expressionContainsFunction(value)) return false;
+                        collectGlobalNames(value, globals);
+                    }
+                    break;
+                }
+                case ast::StmtKind::Assign: {
+                    const auto& assignment = static_cast<const ast::AssignStmt&>(*statement);
+                    for (const auto& value : assignment.values) {
+                        if (expressionContainsFunction(value)) return false;
+                        collectGlobalNames(value, globals);
+                    }
+                    for (const auto& target : assignment.targets) {
+                        if (expressionContainsFunction(target)) return false;
+                        collectGlobalNames(target, globals);
+                    }
+                    break;
+                }
+                case ast::StmtKind::CallStmt: {
+                    const auto& call = static_cast<const ast::CallStmt&>(*statement);
+                    if (expressionContainsFunction(call.call)) return false;
+                    collectGlobalNames(call.call, globals);
+                    break;
+                }
+                case ast::StmtKind::Return: {
+                    const auto& returned = static_cast<const ast::ReturnStmt&>(*statement);
+                    for (const auto& value : returned.values) {
+                        if (expressionContainsFunction(value)) return false;
+                        collectGlobalNames(value, globals);
+                    }
+                    break;
+                }
+                default:
+                    // Nested lexical constructs and function declarations are
+                    // intentionally left to their dedicated structurers.
+                    return false;
+                }
+            }
+        }
+        for (const auto& name : declared)
+            if (globals.count(name)) return false;
+        return true;
+    }
+
+    ast::Block structureIrreducibleDispatcher() {
+        ast::Block output;
+        if (!safeForIrreducibleDispatcher()) return output;
+
+        std::unordered_set<std::string> localNames;
+        for (const auto& block : cfg.blocks) {
+            if (!block.reachable || block.id >= blockBodies.size()) continue;
+            for (const auto& statement : blockBodies[block.id]) {
+                if (statement && statement->kind == ast::StmtKind::LocalAssign) {
+                    const auto& assignment = static_cast<const ast::LocalAssignStmt&>(*statement);
+                    for (const auto& name : assignment.names) localNames.insert(name);
+                }
+            }
+        }
+
+        if (!localNames.empty()) {
+            auto declarations = std::make_shared<ast::LocalAssignStmt>();
+            for (const auto& name : localNames) declarations->names.push_back(name);
+            output.push_back(declarations);
+        }
+
+        const std::string stateName = ctx.naming.reserve("__insaneluau_block");
+        auto initialState = std::make_shared<ast::LocalAssignStmt>();
+        initialState->names.push_back(stateName);
+        initialState->values.push_back(std::make_shared<ast::NumberExpr>(cfg.entryBlock));
+        output.push_back(initialState);
+
+        auto dispatcher = std::make_shared<ast::IfStmt>();
+        for (const auto& block : cfg.blocks) {
+            if (!block.reachable) continue;
+            ast::Block caseBody;
+            for (auto& statement : blockBodies[block.id]) {
+                if (!statement) continue;
+                if (statement->kind == ast::StmtKind::LocalAssign) {
+                    auto& local = static_cast<ast::LocalAssignStmt&>(*statement);
+                    if (!local.values.empty()) {
+                        auto assignment = std::make_shared<ast::AssignStmt>();
+                        for (const auto& name : local.names)
+                            assignment->targets.push_back(std::make_shared<ast::LocalExpr>(name));
+                        assignment->values = std::move(local.values);
+                        caseBody.push_back(assignment);
+                    }
+                } else {
+                    caseBody.push_back(std::move(statement));
+                }
+            }
+
+            const auto* tail = lastInsn(block.id);
+            const auto kind = tail ? ir::classifyBranch(*tail) : ir::BranchKind::None;
+            const auto assignState = [&](std::uint32_t target) -> ast::StmtPtr {
+                auto assignment = std::make_shared<ast::AssignStmt>();
+                assignment->targets.push_back(std::make_shared<ast::LocalExpr>(stateName));
+                assignment->values.push_back(std::make_shared<ast::NumberExpr>(target));
+                return assignment;
+            };
+
+            if (kind == ir::BranchKind::Return) {
+                // The ReturnStmt in the block body terminates this path.
+            } else if (kind == ir::BranchKind::Conditional) {
+                Branch branch;
+                if (!decodeBranch(block.id, branch) ||
+                    branch.thenBlock == kNoBlock || branch.elseBlock == kNoBlock)
+                    return {};
+                auto transition = std::make_shared<ast::IfStmt>();
+                transition->branches.emplace_back(
+                    simplifyExpression(branch.condition),
+                    ast::Block{assignState(branch.thenBlock)});
+                transition->hasElse = true;
+                transition->elseBody.push_back(assignState(branch.elseBlock));
+                caseBody.push_back(transition);
+            } else if (kind == ir::BranchKind::FastCall) {
+                // Execute the source-level fallback path. The alternate edge is
+                // only an interpreter optimization and must not be emitted.
+                if (block.successors.empty()) return {};
+                caseBody.push_back(assignState(block.successors.front()));
+            } else if (kind == ir::BranchKind::Unconditional) {
+                const auto targetPc = ir::getJumpTarget(*tail);
+                if (targetPc < 0 || targetPc >= static_cast<std::int64_t>(cfg.codeWordCount))
+                    caseBody.push_back(std::make_shared<ast::BreakStmt>());
+                else {
+                    const auto target = cfg.blockOfWord[static_cast<std::size_t>(targetPc)];
+                    if (target == kNoBlock) return {};
+                    caseBody.push_back(assignState(target));
+                }
+            } else if (block.successors.size() == 1) {
+                caseBody.push_back(assignState(block.successors.front()));
+            } else if (block.successors.empty()) {
+                caseBody.push_back(std::make_shared<ast::BreakStmt>());
+            } else {
+                return {};
+            }
+
+            auto test = std::make_shared<ast::BinaryExpr>(ast::BinOp::Eq,
+                std::make_shared<ast::LocalExpr>(stateName),
+                std::make_shared<ast::NumberExpr>(block.id));
+            dispatcher->branches.emplace_back(std::move(test), std::move(caseBody));
+        }
+        dispatcher->hasElse = true;
+        dispatcher->elseBody.push_back(std::make_shared<ast::BreakStmt>());
+
+        auto loop = std::make_shared<ast::WhileStmt>();
+        loop->condition = std::make_shared<ast::BoolExpr>(true);
+        loop->body.push_back(dispatcher);
+        output.push_back(loop);
+
+        if (ctx.diagnostics)
+            ctx.diagnostics->warning("IL4007",
+                "Irreducible control flow was reconstructed with a guarded block dispatcher; review variable lifetimes and output semantics");
+        return output;
     }
 
     // ---------------------------------------------------------------------
@@ -615,6 +956,331 @@ struct Structurer {
     }
 };
 
+
+std::string captureStringConstant(const bytecode::Chunk& chunk,
+                                  const bytecode::Prototype& proto,
+                                  std::uint32_t constantIndex) {
+    if (constantIndex >= proto.constants.size()) return {};
+    const auto& constant = proto.constants[constantIndex];
+    if (constant.tag != bytecode::ConstantTag::String ||
+        constant.stringIndex >= chunk.strings.size()) return {};
+    return chunk.strings[constant.stringIndex];
+}
+
+std::string activeDebugLocalName(const bytecode::Prototype& proto,
+                                 const bytecode::Chunk& chunk,
+                                 std::uint32_t reg, std::uint32_t pc) {
+    const bytecode::LocalVar* best = nullptr;
+    for (const auto& local : proto.debug.locals) {
+        if (local.reg != reg || local.nameIndex >= chunk.strings.size() ||
+            local.startpc > pc || pc >= local.endpc) continue;
+        if (!best || local.endpc - local.startpc < best->endpc - best->startpc)
+            best = &local;
+    }
+    return best ? chunk.strings[best->nameIndex] : std::string{};
+}
+
+std::string inferCapturedRegisterName(const ir::Function& function,
+                                      const bytecode::Prototype& proto,
+                                      const bytecode::Chunk& chunk,
+                                      std::uint32_t reg,
+                                      std::uint32_t beforePc,
+                                      const std::vector<std::string>* upvalueHints = nullptr,
+                                      unsigned depth = 0) {
+    if (depth > 8) return {};
+    const auto debugName = activeDebugLocalName(proto, chunk, reg, beforePc);
+    if (!debugName.empty() && naming::isValidIdentifier(debugName))
+        return debugName;
+
+    // Search the reaching definition before the closure creation. This is a
+    // deliberately conservative, local def-use heuristic; it never guesses
+    // from a later write or from an unrelated capture site.
+    for (auto it = function.instructions.rbegin();
+         it != function.instructions.rend(); ++it) {
+        const auto& insn = *it;
+        if (insn.pc >= beforePc) continue;
+        // A branch between a definition and the closure can make the apparent
+        // last textual write non-reaching. Without a full reaching-definitions
+        // solution, abandon the name hint instead of guessing across paths.
+        if (ir::classifyBranch(insn) != ir::BranchKind::None) return {};
+        if (insn.a != reg) continue;
+        if (insn.opcode == ir::Opcode::GetGlobal) {
+            const auto name = captureStringConstant(chunk, proto, insn.aux);
+            if (!name.empty()) return name.substr(name.find_last_of('.') == std::string::npos
+                ? 0 : name.find_last_of('.') + 1);
+        }
+        if (insn.opcode == ir::Opcode::GetTableKs) {
+            const auto name = captureStringConstant(chunk, proto, insn.aux);
+            if (!name.empty()) return name;
+        }
+        if (insn.opcode == ir::Opcode::GetImport && insn.d >= 0 &&
+            static_cast<std::size_t>(insn.d) < proto.constants.size()) {
+            const auto& import = proto.constants[static_cast<std::size_t>(insn.d)];
+            if (import.tag == bytecode::ConstantTag::Import) {
+                const std::uint32_t count = import.importId >> 30;
+                std::string path;
+                bool valid = count >= 1 && count <= 3;
+                for (std::uint32_t part = 0; valid && part < count; ++part) {
+                    const auto index = (import.importId >> (20 - 10 * part)) & 1023u;
+                    const auto component = captureStringConstant(chunk, proto, index);
+                    if (component.empty()) { valid = false; break; }
+                    if (!path.empty()) path.push_back('.');
+                    path += component;
+                }
+                if (valid && !path.empty()) {
+                    const auto dot = path.find_last_of('.');
+                    return dot == std::string::npos ? path : path.substr(dot + 1);
+                }
+            }
+        }
+        if (insn.opcode == ir::Opcode::Move)
+            return inferCapturedRegisterName(function, proto, chunk, insn.b,
+                                             insn.pc, upvalueHints, depth + 1);
+        if (insn.opcode == ir::Opcode::GetUpval) {
+            if (insn.b < proto.debug.upvalues.size()) {
+                const auto nameIndex = proto.debug.upvalues[insn.b].nameIndex;
+                if (nameIndex < chunk.strings.size()) return chunk.strings[nameIndex];
+            }
+            if (upvalueHints && insn.b < upvalueHints->size())
+                return (*upvalueHints)[insn.b];
+            return {};
+        }
+        // Stop at the first recognized register definition, even if it does
+        // not yield a useful name. Looking through it would cross a lifetime.
+        switch (insn.opcode) {
+        case ir::Opcode::LoadNil: case ir::Opcode::LoadB: case ir::Opcode::LoadN:
+        case ir::Opcode::LoadK: case ir::Opcode::LoadKx: case ir::Opcode::GetImport:
+        case ir::Opcode::GetTable: case ir::Opcode::GetTableN: case ir::Opcode::NameCall:
+        case ir::Opcode::NewClosure: case ir::Opcode::DupClosure: case ir::Opcode::NewTable:
+        case ir::Opcode::DupTable: case ir::Opcode::Call: case ir::Opcode::GetVarArgs:
+        case ir::Opcode::Add: case ir::Opcode::Sub: case ir::Opcode::Mul:
+        case ir::Opcode::Div: case ir::Opcode::Mod: case ir::Opcode::Pow:
+        case ir::Opcode::AddK: case ir::Opcode::SubK: case ir::Opcode::MulK:
+        case ir::Opcode::DivK: case ir::Opcode::ModK: case ir::Opcode::PowK:
+        case ir::Opcode::And: case ir::Opcode::Or: case ir::Opcode::Concat:
+        case ir::Opcode::Not: case ir::Opcode::Minus: case ir::Opcode::Length:
+        case ir::Opcode::SubRk: case ir::Opcode::DivRk: case ir::Opcode::IDiv:
+        case ir::Opcode::IDivK:
+            return {};
+        default:
+            break;
+        }
+    }
+    return {};
+}
+
+
+std::uint32_t ssaValueForRegister(const ir::SsaInstructionInfo& info,
+                                  std::uint32_t reg) {
+    for (const auto& use : info.uses)
+        if (use.reg == reg) return use.value;
+    return ir::kNoSsaValue;
+}
+
+std::string inferSsaStringConstant(
+    const ir::Function& function, const bytecode::Prototype& proto,
+    const bytecode::Chunk& chunk, const ir::SsaAnalysis& ssa,
+    std::uint32_t valueId, unsigned depth = 0) {
+    if (depth > 12 || valueId >= ssa.values.size()) return {};
+    const auto& value = ssa.values[valueId];
+    if (value.isPhi) {
+        std::string consensus;
+        for (const auto& incoming : value.incoming) {
+            const auto candidate = inferSsaStringConstant(
+                function, proto, chunk, ssa, incoming.value, depth + 1);
+            if (candidate.empty()) return {};
+            if (consensus.empty()) consensus = candidate;
+            else if (consensus != candidate) return {};
+        }
+        return consensus;
+    }
+    if (value.isLiveIn || value.definitionInstruction >= function.instructions.size())
+        return {};
+    const auto& definition = function.instructions[value.definitionInstruction];
+    std::uint32_t constantIndex = ir::kNoSsaValue;
+    if (definition.opcode == ir::Opcode::LoadK && definition.d >= 0)
+        constantIndex = static_cast<std::uint32_t>(definition.d);
+    else if (definition.opcode == ir::Opcode::LoadKx)
+        constantIndex = definition.aux;
+    else if (definition.opcode == ir::Opcode::Move &&
+             value.definitionInstruction < ssa.instructions.size()) {
+        const auto source = ssaValueForRegister(
+            ssa.instructions[value.definitionInstruction], definition.b);
+        return inferSsaStringConstant(function, proto, chunk, ssa, source, depth + 1);
+    }
+    if (constantIndex >= proto.constants.size()) return {};
+    return captureStringConstant(chunk, proto, constantIndex);
+}
+
+std::string inferSsaValueName(
+    const ir::Function& function, const bytecode::Prototype& proto,
+    const bytecode::Chunk& chunk, const ir::SsaAnalysis& ssa,
+    std::uint32_t valueId, const std::vector<std::string>* upvalueHints,
+    unsigned depth = 0) {
+    if (depth > 12 || valueId >= ssa.values.size()) return {};
+    const auto& value = ssa.values[valueId];
+    if (value.isPhi) {
+        std::string consensus;
+        for (const auto& incoming : value.incoming) {
+            const auto candidate = inferSsaValueName(function, proto, chunk, ssa,
+                incoming.value, upvalueHints, depth + 1);
+            if (candidate.empty()) return {};
+            if (consensus.empty()) consensus = candidate;
+            else if (consensus != candidate) return {};
+        }
+        return consensus;
+    }
+    if (value.isLiveIn || value.definitionInstruction >= function.instructions.size())
+        return {};
+
+    const auto instructionIndex = value.definitionInstruction;
+    const auto& definition = function.instructions[instructionIndex];
+    const auto debugName = activeDebugLocalName(proto, chunk, value.reg, definition.pc);
+    if (!debugName.empty() && naming::isValidIdentifier(debugName)) return debugName;
+
+    if (definition.opcode == ir::Opcode::GetGlobal) {
+        const auto raw = captureStringConstant(chunk, proto, definition.aux);
+        if (!raw.empty()) {
+            const auto dot = raw.find_last_of('.');
+            return raw.substr(dot == std::string::npos ? 0 : dot + 1);
+        }
+    }
+    if (definition.opcode == ir::Opcode::GetTableKs) {
+        const auto raw = captureStringConstant(chunk, proto, definition.aux);
+        if (!raw.empty()) return raw;
+    }
+    if (definition.opcode == ir::Opcode::GetTable &&
+        instructionIndex < ssa.instructions.size()) {
+        const auto keyValue = ssaValueForRegister(ssa.instructions[instructionIndex],
+                                                  definition.c);
+        const auto key = inferSsaStringConstant(function, proto, chunk, ssa, keyValue);
+        if (!key.empty()) return key;
+    }
+    if (definition.opcode == ir::Opcode::GetImport && definition.d >= 0 &&
+        static_cast<std::size_t>(definition.d) < proto.constants.size()) {
+        const auto& import = proto.constants[static_cast<std::size_t>(definition.d)];
+        if (import.tag == bytecode::ConstantTag::Import) {
+            const std::uint32_t count = import.importId >> 30;
+            std::string path;
+            bool valid = count >= 1 && count <= 3;
+            for (std::uint32_t part = 0; valid && part < count; ++part) {
+                const auto index = (import.importId >> (20 - 10 * part)) & 1023u;
+                const auto component = captureStringConstant(chunk, proto, index);
+                if (component.empty()) { valid = false; break; }
+                if (!path.empty()) path.push_back('.');
+                path += component;
+            }
+            if (valid && !path.empty()) {
+                const auto dot = path.find_last_of('.');
+                return dot == std::string::npos ? path : path.substr(dot + 1);
+            }
+        }
+    }
+    if (definition.opcode == ir::Opcode::GetUpval) {
+        if (definition.b < proto.debug.upvalues.size()) {
+            const auto nameIndex = proto.debug.upvalues[definition.b].nameIndex;
+            if (nameIndex < chunk.strings.size()) return chunk.strings[nameIndex];
+        }
+        if (upvalueHints && definition.b < upvalueHints->size())
+            return (*upvalueHints)[definition.b];
+    }
+    if (definition.opcode == ir::Opcode::Move && instructionIndex < ssa.instructions.size()) {
+        const auto source = ssaValueForRegister(ssa.instructions[instructionIndex], definition.b);
+        return inferSsaValueName(function, proto, chunk, ssa, source,
+                                 upvalueHints, depth + 1);
+    }
+    return {};
+}
+
+std::vector<std::vector<std::string>> inferClosureUpvalueNames(
+    const ir::Module& module, const bytecode::Chunk& chunk,
+    const ir::ModuleAnalysis& analysis) {
+    std::vector<std::vector<std::string>> hints(chunk.prototypes.size());
+    std::vector<std::vector<std::uint8_t>> conflicts(chunk.prototypes.size());
+    for (std::size_t i = 0; i < chunk.prototypes.size(); ++i) {
+        const auto count = chunk.prototypes[i]->numUpvalues;
+        hints[i].resize(count);
+        conflicts[i].assign(count, 0);
+    }
+
+    // Repeat until stable so names can flow through nested closure chains:
+    // child captures parent upvalue, which itself was inferred from a grandparent.
+    const std::size_t maxPasses = std::max<std::size_t>(1, module.functions.size());
+    for (std::size_t pass = 0; pass < maxPasses; ++pass) {
+        bool changed = false;
+        for (std::size_t parentIndex = 0;
+             parentIndex < module.functions.size() && parentIndex < chunk.prototypes.size();
+             ++parentIndex) {
+            const auto& parentFunction = module.functions[parentIndex];
+            const auto& parentProto = *chunk.prototypes[parentIndex];
+            for (std::size_t i = 0; i < parentFunction.instructions.size(); ++i) {
+                const auto& closure = parentFunction.instructions[i];
+                if (closure.opcode != ir::Opcode::NewClosure || closure.d < 0)
+                    continue;
+                const auto childOrdinal = static_cast<std::uint32_t>(closure.d);
+                if (childOrdinal >= parentProto.childIndices.size()) continue;
+                const auto childIndex = parentProto.childIndices[childOrdinal];
+                if (childIndex >= chunk.prototypes.size()) continue;
+                const auto captureCount = chunk.prototypes[childIndex]->numUpvalues;
+                for (std::uint32_t upvalue = 0; upvalue < captureCount; ++upvalue) {
+                    const auto captureIndex = i + 1 + upvalue;
+                    if (captureIndex >= parentFunction.instructions.size()) break;
+                    const auto& capture = parentFunction.instructions[captureIndex];
+                    if (capture.opcode != ir::Opcode::Capture) break;
+                    if (conflicts[childIndex][upvalue]) continue;
+
+                    std::string candidate;
+                    if (capture.a == 2) { // LCT_UPVAL
+                        if (capture.b < parentProto.debug.upvalues.size()) {
+                            const auto nameIndex = parentProto.debug.upvalues[capture.b].nameIndex;
+                            if (nameIndex < chunk.strings.size())
+                                candidate = chunk.strings[nameIndex];
+                        }
+                        if (candidate.empty() && parentIndex < hints.size() &&
+                            capture.b < hints[parentIndex].size())
+                            candidate = hints[parentIndex][capture.b];
+                    } else if (capture.a == 0 || capture.a == 1) { // VAL / REF
+                        if (parentIndex < analysis.functions.size() &&
+                            captureIndex < analysis.functions[parentIndex].ssa.instructions.size()) {
+                            const auto valueId = ssaValueForRegister(
+                                analysis.functions[parentIndex].ssa.instructions[captureIndex],
+                                capture.b);
+                            candidate = inferSsaValueName(
+                                parentFunction, parentProto, chunk,
+                                analysis.functions[parentIndex].ssa, valueId,
+                                parentIndex < hints.size() ? &hints[parentIndex] : nullptr);
+                        }
+                        if (candidate.empty()) {
+                            candidate = inferCapturedRegisterName(
+                                parentFunction, parentProto, chunk, capture.b, closure.pc,
+                                parentIndex < hints.size() ? &hints[parentIndex] : nullptr);
+                        }
+                    }
+                    if (candidate.empty() ||
+                        !naming::isValidIdentifier(naming::sanitizeIdentifier(candidate)))
+                        continue;
+
+                    auto& slot = hints[childIndex][upvalue];
+                    if (slot.empty()) {
+                        slot = candidate;
+                        changed = true;
+                    } else if (slot != candidate) {
+                        conflicts[childIndex][upvalue] = 1;
+                        slot.clear();
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if (!changed) break;
+    }
+
+    for (std::size_t proto = 0; proto < hints.size(); ++proto)
+        for (std::size_t upvalue = 0; upvalue < hints[proto].size(); ++upvalue)
+            if (conflicts[proto][upvalue]) hints[proto][upvalue].clear();
+    return hints;
+}
+
 } // namespace
 
 bool reconstructModule(const ir::Module& module,
@@ -632,6 +1298,8 @@ bool reconstructModule(const ir::Module& module,
         diagnostics.error("IL5002", "Chunk / IR prototype count mismatch");
         return false;
     }
+
+    const auto closureUpvalueHints = inferClosureUpvalueNames(module, chunk, analysis);
 
     outFunctions.clear();
     outFunctions.resize(module.functions.size());
@@ -662,6 +1330,13 @@ bool reconstructModule(const ir::Module& module,
 
         if (options.preserveDebugNames)
             ctx.naming.loadDebugNames(proto, chunk);
+        if (idx < closureUpvalueHints.size()) {
+            for (std::size_t upvalue = 0; upvalue < closureUpvalueHints[idx].size(); ++upvalue) {
+                if (!closureUpvalueHints[idx][upvalue].empty())
+                    ctx.naming.suggestForUpvalue(
+                        static_cast<std::uint32_t>(upvalue), closureUpvalueHints[idx][upvalue]);
+            }
+        }
         ctx.functionName = inferFunctionName(proto, chunk);
         fnExpr->debugName = ctx.functionName;
 
@@ -731,11 +1406,17 @@ bool reconstructModule(const ir::Module& module,
         // Structured control flow is optional; straight-line mode is useful
         // for inspecting the decoded instruction stream without CFG regions.
         ast::Block structured;
-        if (options.reconstructControlFlow && cfa.cfg.reducible && !cfa.cfg.blocks.empty()) {
+        if (options.reconstructControlFlow && !cfa.cfg.blocks.empty()) {
             Structurer structurer(ctx);
-            structured = structurer.structureRegion(cfa.cfg.entryBlock, kNoBlock);
+            if (cfa.cfg.reducible) {
+                structured = structurer.structureRegion(cfa.cfg.entryBlock, kNoBlock);
+            } else {
+                structured = structurer.structureIrreducibleDispatcher();
+            }
         }
-        // If structuring produced nothing usable, fall back to straight-line.
+        // If the guarded irreducible dispatcher cannot prove the register and
+        // lexical assumptions it needs, retain the existing conservative
+        // straight-line fallback and its IL4006 warning.
         if (structured.empty()) structured = straight;
 
         fnExpr->body = std::move(structured);

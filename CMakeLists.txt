@@ -36,12 +36,14 @@ add_library(InsaneLuau
     src/IR/InstructionDecoder.cpp
     src/Analysis/ControlFlowGraph.cpp
     src/Analysis/Dominators.cpp
+    src/Analysis/SSA.cpp
     src/Analysis/LoopDetection.cpp
     src/Naming/SemanticNaming.cpp
     src/Reconstruction/ExpressionBuilder.cpp
     src/Reconstruction/ControlFlowReconstruction.cpp
     src/Output/LuauEmitter.cpp
     src/Output/OutputValidator.cpp
+    src/Output/SemanticValidator.cpp
     src/Decompiler.cpp
 )
 

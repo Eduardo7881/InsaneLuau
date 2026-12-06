@@ -50,6 +50,18 @@ public:
         return true;
     }
 
+    bool readI64(std::int64_t& out) {
+        if (!require(8)) return false;
+        std::uint64_t bits = 0;
+        for (int i = 0; i < 8; ++i) {
+            bits |= static_cast<std::uint64_t>(data_[pos_ + static_cast<std::size_t>(i)])
+                    << (8 * i);
+        }
+        std::memcpy(&out, &bits, 8);
+        pos_ += 8;
+        return true;
+    }
+
     bool readF64(double& out) {
         if (!require(8)) return false;
         std::uint64_t u = 0;
@@ -261,11 +273,24 @@ bool parsePrototype(Reader& r, const Chunk& chunk, const Options& options,
         case ConstantTag::Boolean: {
             std::uint8_t b = 0;
             if (!r.readU8(b)) return false;
+            if (b > 1) {
+                diag.error("IL2054",
+                    "Boolean constant has invalid encoded value " +
+                    std::to_string(b) + " in prototype " + std::to_string(index));
+                return false;
+            }
             c.boolValue = (b != 0);
             break;
         }
         case ConstantTag::Number:
             if (!r.readF64(c.numberValue)) return false;
+            break;
+        case ConstantTag::IntegerDeprecated:
+            if (version.bytecode != 8) {
+                diag.error("IL2055", "Integer constant tag is only valid in bytecode version 8");
+                return false;
+            }
+            if (!r.readI64(c.integerValue)) return false;
             break;
         case ConstantTag::Vector:
             for (int j = 0; j < 4; ++j) {
@@ -300,6 +325,32 @@ bool parsePrototype(Reader& r, const Chunk& chunk, const Options& options,
                         "Table-template key constant index " +
                         std::to_string(c.tableKeys[j]) +
                         " is out of bounds in prototype " + std::to_string(index));
+                    return false;
+                }
+            }
+            break;
+        }
+        case ConstantTag::TableWithConstants: {
+            if (version.bytecode < 7) {
+                diag.error("IL2056", "TABLE_WITH_CONSTANTS requires bytecode version 7 or newer");
+                return false;
+            }
+            std::uint32_t entryCount = 0;
+            if (!r.readVarInt(entryCount)) return false;
+            if (entryCount > constSize || entryCount > r.remaining() / 5) {
+                diag.error("IL2057",
+                    "TABLE_WITH_CONSTANTS entry count cannot fit in the constant pool or input");
+                return false;
+            }
+            c.tableKeys.resize(entryCount);
+            c.tableValues.resize(entryCount);
+            for (std::uint32_t j = 0; j < entryCount; ++j) {
+                if (!r.readVarInt(c.tableKeys[j]) || !r.readU32(c.tableValues[j]))
+                    return false;
+                if (c.tableKeys[j] >= constSize || c.tableValues[j] >= constSize) {
+                    diag.error("IL2058",
+                        "TABLE_WITH_CONSTANTS key/value index is out of bounds in prototype " +
+                        std::to_string(index));
                     return false;
                 }
             }
@@ -605,28 +656,31 @@ std::uint32_t Chunk::totalPrototypeCount() const {
     return static_cast<std::uint32_t>(prototypes.size());
 }
 
-std::uint32_t Chunk::totalInstructionCount() const {
-    std::uint64_t n = 0;
-    for (const auto& p : prototypes) n += p->code.size();
-    if (n > std::numeric_limits<std::uint32_t>::max())
-        return std::numeric_limits<std::uint32_t>::max();
-    return static_cast<std::uint32_t>(n);
+std::uint64_t Chunk::totalInstructionCount() const {
+    std::uint64_t count = 0;
+    for (const auto& prototype : prototypes) {
+        const auto words = static_cast<std::uint64_t>(prototype->code.size());
+        if (words > std::numeric_limits<std::uint64_t>::max() - count)
+            return std::numeric_limits<std::uint64_t>::max();
+        count += words;
+    }
+    return count;
 }
 
-std::uint32_t Chunk::totalStringConstantCount() const {
-    std::uint32_t n = 0;
-    for (const auto& p : prototypes)
-        for (const auto& c : p->constants)
-            if (c.tag == ConstantTag::String) ++n;
-    return n;
+std::uint64_t Chunk::totalStringConstantCount() const {
+    std::uint64_t count = 0;
+    for (const auto& prototype : prototypes)
+        for (const auto& constant : prototype->constants)
+            if (constant.tag == ConstantTag::String) ++count;
+    return count;
 }
 
-std::uint32_t Chunk::totalNumericConstantCount() const {
-    std::uint32_t n = 0;
-    for (const auto& p : prototypes)
-        for (const auto& c : p->constants)
-            if (c.tag == ConstantTag::Number) ++n;
-    return n;
+std::uint64_t Chunk::totalNumericConstantCount() const {
+    std::uint64_t count = 0;
+    for (const auto& prototype : prototypes)
+        for (const auto& constant : prototype->constants)
+            if (constant.tag == ConstantTag::Number) ++count;
+    return count;
 }
 
 } // namespace bytecode

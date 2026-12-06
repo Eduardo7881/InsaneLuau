@@ -11,17 +11,38 @@ not contain enough information to recreate the exact source-level construct.
 
 ## Features
 
-- Reads serialized Luau bytecode versions **3 through 6** and type-info versions
+- Reads serialized Luau bytecode versions **3 through 9** and type-info versions
   **1 through 3** (where a type-version byte is present).
-- Decodes the opcode set mapped from the Luau **0.636** bytecode definition.
-- Builds an intermediate representation and a control-flow graph.
-- Reconstructs common expressions, global/property access, calls, table fields,
-  returns, conditionals, and common loop forms on a best-effort basis.
-- Uses debug local/upvalue names when available, plus semantic hints and neutral
-  readable names when debug information is missing.
-- Emits escaped, indented Luau source.
+- Decodes the opcode set mapped from the Luau **0.636** bytecode definition, including the v9 userdata-field instruction family.
+- Builds an intermediate representation, control-flow graph, dominator tree,
+  natural-loop analysis, and register SSA with dominance-frontier phi nodes.
+- Uses SSA reaching definitions to resolve contextual names across branch joins
+  and infer closure upvalue names only when all incoming paths agree.
+- Records closure capture modes (`VAL`, `REF`, `UPVAL`) and `FASTCALL` fallback
+  sequences for diagnostics and reconstruction.
+- Reconstructs common expressions, global/property access, calls, fixed and
+  multiple returns, table literals (including constant-backed tables),
+  conditionals, and common loop forms on a best-effort basis.
+- Attempts a guarded block dispatcher for a narrow safe subset of irreducible
+  control flow; unsupported cases retain a conservative fallback.
+- Uses debug local/upvalue names when available, plus semantic hints from globals,
+  imports, constant property keys, string-key register accesses, method calls, and
+  conservative MOVE propagation when debug information is missing.
+- Infers closure upvalue names from `CAPTURE` metadata and propagates those hints
+  through nested closure chains; ambiguous or branch-dependent hints are omitted.
+- Reconstructs nested natural loops and preserves work performed in loop headers
+  and latches, including calls that must execute on every iteration.
+- Simplifies constant numeric, boolean, string, and comparison expressions while
+  preserving short-circuit behavior and avoiding lossy folding of 64-bit integers.
+- Runs structural/lexical AST validation before emission, checking identifier
+  validity, assignable targets, loop-control scope, variadic scope, and nested
+  function bodies. This does not prove runtime equivalence.
+- Emits escaped, consistently indented Luau source while preserving operator
+  associativity and unary/exponent precedence.
+- Enforces the generated-source size cap while emitting, rather than after an
+  unbounded temporary string has already been allocated.
 - Offers configurable input, instruction, string, output, and phase-boundary
-  time limits.
+  time limits; reports prototype, instruction, CFG, loop, and constant stats.
 - Has no runtime dependency on Luau and does not execute the input bytecode.
 
 ## Requirements
@@ -62,6 +83,14 @@ ctest --test-dir build-fixtures --output-on-failure
 This option requires network access on the first configure. The version pin is
 kept in `tests/cmake/PinnedLuau.cmake`.
 
+### Runtime equivalence tests
+
+Set `INSANELUAU_BUILD_ROUNDTRIP_TEST=ON` to build an optional test harness when
+Luau VM and compiler targets are available. It compiles sample Luau programs,
+decompiles and recompiles the output, then compares primitive return values and
+selected side-effect/loop cases in isolated VM states. The harness is not part
+of the offline default and does not prove equivalence for arbitrary programs.
+
 ### Optional parser validation
 
 To validate emitted source with the official Luau parser, configure the library
@@ -92,8 +121,16 @@ Write the result to a file:
 ./build/examples/insaneluau_file_decompiler script.luac -o script.luau
 ```
 
-Use `--help` to see the available flags. The `--validate` flag only works when
-the library was built with `INSANELUAU_WITH_LUAU_VALIDATION=ON`.
+Read from standard input, inspect detailed statistics, or set resource limits:
+
+```sh
+cat script.luac | ./build/examples/insaneluau_file_decompiler - --stats
+./build/examples/insaneluau_file_decompiler script.luac \
+  --max-input-bytes 67108864 --max-output-bytes 33554432 --max-time-ms 10000
+```
+
+Use `--help` to see all available flags. The `--validate` flag only works
+when the library was built with `INSANELUAU_WITH_LUAU_VALIDATION=ON`.
 
 ## Library usage
 

@@ -53,6 +53,9 @@ std::string sanitizeIdentifier(const std::string& s) {
     if (out.empty() || std::isdigit(static_cast<unsigned char>(out[0])))
         out = "v_" + out;
     while (!out.empty() && out.back() == '_') out.pop_back();
+    // A string made entirely of punctuation (or only underscores) can be
+    // reduced to an empty identifier by the trailing-underscore cleanup.
+    if (out.empty()) out = "value";
     if (keywords().count(out)) out += "_";
     return out;
 }
@@ -167,10 +170,18 @@ std::string NamingContext::suggestForParameter(std::uint32_t reg) {
     return n;
 }
 
-std::string NamingContext::suggestForUpvalue(std::uint32_t index) {
+std::string NamingContext::suggestForUpvalue(std::uint32_t index,
+                                              const std::string& hint) {
     auto it = upvalueNames_.find(index);
     if (it != upvalueNames_.end()) return it->second;
-    std::string n = uniquify("upvalue");
+
+    // A parent closure's CAPTURE operand can provide stronger evidence than
+    // the generic "upvalue" fallback. Debug names are loaded first and always
+    // win; inferred names are only used when the child has no debug metadata.
+    const std::string base = hint.empty()
+        ? std::string("upvalue")
+        : sanitizeIdentifier(toCamelCase(hint));
+    std::string n = uniquify(base);
     upvalueNames_[index] = n;
     return n;
 }

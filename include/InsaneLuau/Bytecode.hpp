@@ -14,7 +14,7 @@ namespace bytecode {
 
 namespace versions {
 constexpr std::uint8_t kBytecodeMin    = 3;   // v3: no type byte
-constexpr std::uint8_t kBytecodeMax    = 6;
+constexpr std::uint8_t kBytecodeMax    = 9;
 constexpr std::uint8_t kTypeVersionMin = 1;
 constexpr std::uint8_t kTypeVersionMax = 3;
 } // namespace versions
@@ -28,6 +28,8 @@ enum class ConstantTag : std::uint8_t {
     Table   = 5,
     Closure = 6,
     Vector  = 7,
+    TableWithConstants = 8,
+    IntegerDeprecated = 9,
 };
 
 struct BytecodeVersion {
@@ -40,10 +42,12 @@ struct Constant {
     ConstantTag   tag = ConstantTag::Nil;
     bool          boolValue   = false;
     double        numberValue = 0.0;
+    std::int64_t  integerValue = 0;
     std::uint32_t stringIndex = 0;      // index into Chunk::strings
     std::uint32_t importId    = 0;
     std::uint32_t protoIndex  = 0;      // index into Chunk::prototypes
     std::vector<std::uint32_t> tableKeys;
+    std::vector<std::uint32_t> tableValues; // populated by TABLE_WITH_CONSTANTS
     float         vector[4] = {0, 0, 0, 0};
 };
 
@@ -98,9 +102,9 @@ struct Chunk {
     std::uint32_t                              mainProtoIndex = 0;
 
     std::uint32_t totalPrototypeCount() const;
-    std::uint32_t totalInstructionCount() const;
-    std::uint32_t totalStringConstantCount() const;
-    std::uint32_t totalNumericConstantCount() const;
+    std::uint64_t totalInstructionCount() const;
+    std::uint64_t totalStringConstantCount() const;
+    std::uint64_t totalNumericConstantCount() const;
 
     const Prototype* main() const {
         return mainProtoIndex < prototypes.size()

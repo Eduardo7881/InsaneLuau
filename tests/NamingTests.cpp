@@ -12,6 +12,9 @@ void testSanitize() {
     CHECK(sanitizeIdentifier("hello world") == "hello_world");
     CHECK(sanitizeIdentifier("1abc") == "v_1abc");
     CHECK(sanitizeIdentifier("while") == "while_");
+    CHECK(sanitizeIdentifier("_") == "value");
+    CHECK(sanitizeIdentifier("---") == "value");
+    CHECK(isValidIdentifier(sanitizeIdentifier("---")));
     CHECK(isValidIdentifier("x"));
     CHECK(!isValidIdentifier("for"));
 }

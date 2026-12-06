@@ -37,8 +37,10 @@ metadata, decoded instructions, and child-function indices.
 
 ## Bytecode format support
 
-The reader accepts serialized bytecode versions 3 through 6. Versions 4 through
-6 also carry a type-version byte; supported type versions are 1 through 3.
+The reader accepts serialized bytecode versions 3 through 9. Versions 4
+through 9 also carry a type-version byte; supported type versions are 1 through
+3. Version 7 adds userdata remapping metadata and version 8 changes the table
+constant encoding; version 9 introduces additional userdata-field opcodes.
 The parser reads and safely skips type-info payloads but does not interpret them
 or emit type annotations. Raw opcode values are mapped against the Luau 0.636
 bytecode definition pinned in `tests/cmake/PinnedLuau.cmake`.
@@ -54,7 +56,13 @@ opcode table, these include:
 `FASTCALL2K`, `FASTCALL3`, and `JUMPXEQK*`.
 
 `NEWCLOSURE` is followed by one `CAPTURE` instruction per captured upvalue;
-those capture instructions are decoded as ordinary instructions.
+those capture instructions are decoded as ordinary instructions. During
+analysis, each `NEWCLOSURE` receives a closure-site record containing the target
+child prototype, expected capture count, capture modes, source indices, and the
+reaching SSA value for local captures. Reconstruction uses SSA phi consensus to
+infer conservative upvalue names, including multi-level names propagated
+through nested closures. Capture metadata is not yet a full model of mutable
+lexical aliasing and lifetime.
 
 If an AUX word is required but missing, decoding stops with `IL3002`.
 Unknown raw opcode values stop decoding with `IL3001`.

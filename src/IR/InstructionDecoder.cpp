@@ -101,6 +101,12 @@ bool lookup(std::uint8_t raw, OpInfo& out) {
     case 80: out = {Opcode::JumpXEqKS,    Encoding::AD,  true }; return true;
     case 81: out = {Opcode::IDiv,         Encoding::ABC, false}; return true;
     case 82: out = {Opcode::IDivK,        Encoding::ABC, false}; return true;
+    // Luau bytecode v9: userdata-field instructions share the semantics of
+    // their generic table counterparts. AUX carries key constant in low 16 bits
+    // and a VM cache slot in the upper 16 bits.
+    case 83: out = {Opcode::GetTableKs,   Encoding::ABC, true }; return true;
+    case 84: out = {Opcode::SetTableKs,   Encoding::ABC, true }; return true;
+    case 85: out = {Opcode::NameCall,     Encoding::ABC, true }; return true;
     default: return false;
     }
 }
@@ -146,6 +152,8 @@ bool decodeOne(const bytecode::Prototype& proto, std::uint32_t& pc,
             return false;
         }
         out.aux = proto.code[pc + 1];
+        if (op >= 83 && op <= 85)
+            out.aux &= 0xFFFFu; // strip the 16-bit runtime cache-slot hint
         consumed = 2;
     }
 

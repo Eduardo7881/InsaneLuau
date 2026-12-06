@@ -45,6 +45,9 @@ bool reconstructModule(const ir::Module& module,
                        ast::Block& outMain,
                        std::vector<std::shared_ptr<ast::FunctionExpr>>& outFunctions);
 
+// Simplifies only expressions whose result is provable from pure literals.
+// IntegerExpr values remain exact and are never coerced to double.
+ast::ExprPtr simplifyExpression(ast::ExprPtr expression);
 ast::Block buildFunctionStraightLine(FunctionContext& ctx);
 std::vector<ast::Block> buildFunctionBlockBodies(FunctionContext& ctx);
 

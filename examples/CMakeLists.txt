@@ -16,6 +16,9 @@ if (INSANELUAU_BUILD_TESTS)
     add_test(
         NAME insaneluau_cli_help
         COMMAND insaneluau_file_decompiler --help)
+    add_test(
+        NAME insaneluau_cli_version
+        COMMAND insaneluau_file_decompiler --version)
 endif()
 
 
